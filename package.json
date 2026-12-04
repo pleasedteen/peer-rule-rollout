@@ -1,0 +1,26 @@
+{
+  "name": "park-rule-relay-middleware",
+  "version": "1.0.0",
+  "private": true,
+  "description": "园区设备接入服务规则包分批发布、断源接力与回退中间件（TypeScript + Node.js）",
+  "main": "dist/src/control/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node dist/test/acceptance.js",
+    "fixture": "npm run build && node dist/scripts/fault-fixture.js",
+    "submit:example": "npm run build && node dist/scripts/submit-example.js",
+    "precontrol": "npm run build",
+    "control": "node dist/src/control/main.js",
+    "prenode": "npm run build",
+    "node": "node dist/src/node/main.js",
+    "start:demo": "bash scripts/start-demo.sh",
+    "stop:demo": "bash scripts/stop-demo.sh"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

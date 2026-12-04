@@ -1,0 +1,9 @@
+{
+  "input": {
+    "deviceId": "DEV-7788",
+    "firmware": "1.9.0",
+    "deviceType": "gateway",
+    "siteId": "SITE-A",
+    "payload": { "temperature": 26.5, "online": true }
+  }
+}
