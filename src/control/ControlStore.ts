@@ -61,6 +61,12 @@ export class ControlStore {
     return list.reduce((max, d) => Math.max(max, d.seq), 0) + 1;
   }
 
+  /** 同一目标节点专属的下发序号：严格递增，节点据此判定乱序与缺前序 */
+  nextTargetSeq(rid: string, nodeId: string): number {
+    const list = this.decisions.get(rid) ?? [];
+    return list.reduce((max, d) => (d.targetNodeId === nodeId ? Math.max(max, d.targetSeq ?? d.seq) : max), 0) + 1;
+  }
+
   appendDecision(rec: DecisionRecord): void {
     const list = this.decisions.get(rec.releaseId) ?? [];
     list.push(rec);

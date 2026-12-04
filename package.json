@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node dist/test/acceptance.js",
     "fixture": "npm run build && node dist/scripts/fault-fixture.js",
+    "reproduce:decisions": "npm run build && node dist/scripts/decision-fault-fixture.js",
     "submit:example": "npm run build && node dist/scripts/submit-example.js",
     "precontrol": "npm run build",
     "control": "node dist/src/control/main.js",

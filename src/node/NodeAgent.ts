@@ -5,9 +5,11 @@ import { BASELINE_PACK, validateWithPack } from '../domain/rules';
 import { HttpClient, readRawBody, sendJson, sendError, listenServer, closeServer } from '../shared/http';
 import { sha256, nowIso, sleep } from '../shared/util';
 import type {
+  AppliedDecisionOutcome,
   DecisionRecord,
   ExecutedTransfer,
   Manifest,
+  NodePhase,
   NodeReleaseState,
   NodeSnapshot,
   PlannedTransfer,
@@ -15,6 +17,8 @@ import type {
   ValidateInput,
 } from '../shared/types';
 import type {
+  AckDecisionRequest,
+  ApplyDecisionResponse,
   AssignReleaseDto,
   FetchSourceRequest,
   RelaySendRequest,
@@ -425,33 +429,108 @@ export class NodeAgent {
 
   // ---------------------------------------------------------------- 决策：暂停/恢复/回退
 
-  /** 应用控制端决策（推送或断线重连后拉取补做），按 seq 幂等有序 */
-  async applyDecision(rec: DecisionRecord): Promise<{ applied: boolean; restoredVersion?: string; phase: NodeReleaseState['phase'] }> {
+  /**
+   * 应用控制端决策（推送或断线重连后拉取补做）。同一节点的决定按 targetSeq 严格有序：
+   *  - 已执行过：原样返回当时结果（重复送达保留原执行结果），不再改动状态；
+   *  - 缺前序（乱序到达）：暂存 pending，不执行，等前序补齐后按序生效；
+   *  - 前序到位：执行并把随后已暂存的连续决定一并按序执行。
+   */
+  async applyDecision(rec: DecisionRecord): Promise<ApplyDecisionResponse> {
     return await this.stateMutex.run(async () => {
       const state = this.store.state.releases[rec.releaseId];
       if (!state) throw new Error(`节点尚未收到发布 ${rec.releaseId}，无法应用决策 ${rec.seq}`);
-      if (rec.seq <= state.lastDecisionSeq) {
-        return { applied: false, restoredVersion: state.effectiveVersion, phase: state.phase };
+      state.decisionLog ??= {};
+      state.stagedDecisions ??= {};
+      const dseq = rec.targetSeq ?? rec.seq;
+      const log = state.decisionLog;
+
+      const prior = log[String(rec.seq)];
+      if (prior) {
+        // 重复送达：保留原执行结果（含回退当时恢复的版本）
+        return { ok: true, applied: true, alreadyApplied: true, outcome: prior, flushed: [], phase: state.phase, restoredVersion: prior.restoredVersion };
       }
-      let restoredVersion: string | undefined;
-      if (rec.type === 'pause') {
-        state.paused = true;
-        state.phase = 'paused';
-        this.store.event({ kind: 'decision-pause', seq: rec.seq, reason: rec.reason });
-        this.log(`[${this.nodeId}] 确认暂停决定 #${rec.seq}：收包继续，禁止切新版`);
-      } else if (rec.type === 'resume') {
-        state.paused = false;
-        state.phase = state.ready ? 'ready' : 'collecting';
-        this.store.event({ kind: 'decision-resume', seq: rec.seq });
-        this.log(`[${this.nodeId}] 确认恢复决定 #${rec.seq}：允许逐台启用`);
-      } else if (rec.type === 'rollback') {
-        restoredVersion = this.performRollback(state, 'decision', rec.seq);
+
+      if (dseq <= state.lastDecisionSeq) {
+        // 水位之前的重复/迟到投递：未记录则不执行，返回当前阶段，不倒退水位
+        return { ok: true, applied: false, flushed: [], phase: state.phase };
       }
-      state.lastDecisionSeq = rec.seq;
+
+      if (dseq > state.lastDecisionSeq + 1) {
+        // 乱序：缺前序，暂存待命；控制端据此保持 pending
+        state.stagedDecisions[String(rec.seq)] = rec;
+        this.store.persist();
+        this.store.event({ kind: 'decision-staged', releaseId: rec.releaseId, seq: rec.seq, targetSeq: dseq, waitingFor: state.lastDecisionSeq + 1 });
+        this.log(`[${this.nodeId}] 决策 #${rec.seq}(targetSeq=${dseq}) 乱序到达，暂存等待前序 ${state.lastDecisionSeq + 1}`);
+        return { ok: true, applied: false, flushed: [], phase: state.phase };
+      }
+
+      // 前序连续：执行本条，并顺带把已暂存的连续后续决定按序执行
+      const nowApply = (r: DecisionRecord): AppliedDecisionOutcome => this.executeDecision(state, r);
+      const outcome = nowApply(rec);
+      state.lastDecisionSeq = dseq;
+      const flushed: AppliedDecisionOutcome[] = [];
+      let cursor = state.lastDecisionSeq + 1;
+      for (;;) {
+        const next = Object.values(state.stagedDecisions)
+          .filter((d) => (d.targetSeq ?? d.seq) === cursor)
+          .sort((a, b) => a.seq - b.seq)[0];
+        if (!next) break;
+        delete state.stagedDecisions[String(next.seq)];
+        flushed.push(nowApply(next));
+        state.lastDecisionSeq = cursor;
+        cursor += 1;
+      }
       state.updatedAt = nowIso();
       this.store.persist();
-      return { applied: true, restoredVersion, phase: state.phase };
+      return {
+        ok: true,
+        applied: true,
+        outcome,
+        flushed,
+        phase: state.phase,
+        restoredVersion: outcome.restoredVersion,
+      };
     });
+  }
+
+  /** 真正执行一条决策并持久化其执行结果；调用方已持有状态锁 */
+  private executeDecision(state: NodeReleaseState, rec: DecisionRecord): AppliedDecisionOutcome {
+    let restoredVersion: string | undefined;
+    if (rec.type === 'pause') {
+      if (!state.paused) state.phaseBeforePause = state.phase;
+      state.paused = true;
+      state.phase = 'paused';
+      this.store.event({ kind: 'decision-pause', seq: rec.seq, reason: rec.reason });
+      this.log(`[${this.nodeId}] 确认暂停决定 #${rec.seq}：收包继续，禁止切新版`);
+    } else if (rec.type === 'resume') {
+      state.paused = false;
+      state.phase = this.resumedPhase(state);
+      state.phaseBeforePause = undefined;
+      this.store.event({ kind: 'decision-resume', seq: rec.seq });
+      this.log(`[${this.nodeId}] 确认恢复决定 #${rec.seq}：允许逐台启用`);
+    } else if (rec.type === 'rollback') {
+      restoredVersion = this.performRollback(state, 'decision', rec.seq);
+    }
+    state.updatedAt = nowIso();
+    const outcome: AppliedDecisionOutcome = {
+      seq: rec.seq,
+      type: rec.type,
+      appliedAt: nowIso(),
+      phase: state.phase,
+      restoredVersion,
+    };
+    state.decisionLog ??= {};
+    state.decisionLog[String(rec.seq)] = outcome;
+    return outcome;
+  }
+
+  /** 恢复决定后的阶段：优先还原暂停前阶段（确实仍在目标版本上的已启用节点保持已启用），否则按收包/回退情况推导 */
+  private resumedPhase(state: NodeReleaseState): NodePhase {
+    if (state.phase === 'rolled-back') return 'rolled-back';
+    const before = state.phaseBeforePause;
+    if (before === 'rolled-back') return 'rolled-back';
+    if (before === 'enabled' && state.effectiveVersion === state.targetVersion) return 'enabled';
+    return state.ready ? 'ready' : 'collecting';
   }
 
   /**
@@ -577,13 +656,14 @@ export class NodeAgent {
       } satisfies import('../shared/protocol').HeartbeatRequest);
       if (resp.status !== 200) throw new Error(`heartbeat HTTP ${resp.status}`);
       this.lastHeartbeatError = null;
+      await this.replayReceipts();
       await this.syncDecisions();
     } catch (err) {
       this.lastHeartbeatError = (err as Error).message;
     }
   }
 
-  /** 从控制端拉取 seq 大于本地水位的决策并按序应用、回执 */
+  /** 从控制端拉取本节点尚未确认执行的决定，按 targetSeq 升序应用并逐条回执真实结果 */
   async syncDecisions(): Promise<void> {
     for (const rid of Object.keys(this.store.state.releases)) {
       const state = this.store.state.releases[rid];
@@ -593,21 +673,57 @@ export class NodeAgent {
         );
         const decisions = resp.json?.decisions ?? [];
         for (const rec of decisions) {
-          const outcome = await this.applyDecision(rec);
-          if (outcome.applied) {
-            await this.client.postJson(
-              `${this.opts.controlUrl}/api/releases/${encodeURIComponent(rid)}/decisions/ack`,
-              {
-                nodeId: this.nodeId,
-                seq: rec.seq,
-                applied: true,
-                restoredVersion: outcome.restoredVersion,
-              } satisfies import('../shared/protocol').AckDecisionRequest,
-            );
+          const result = await this.applyDecision(rec);
+          for (const outcome of this.outcomesOf(result)) {
+            await this.sendAck(rid, { seq: outcome.seq, applied: true, appliedAt: outcome.appliedAt, phase: outcome.phase, restoredVersion: outcome.restoredVersion });
+          }
+          if (!result.applied) {
+            // 暂存/缺前序：如实回执为未执行，控制端保持 pending
+            await this.sendAck(rid, { seq: rec.seq, applied: false, error: 'awaiting-previous-decision' });
           }
         }
       } catch {
         // 控制端不可达时静默保留本地状态；下次心跳/重连继续补做
+      }
+    }
+  }
+
+  /** 应用结果里实际执行过的决定（含顺带按序执行的暂存决定） */
+  private outcomesOf(result: ApplyDecisionResponse): AppliedDecisionOutcome[] {
+    const out: AppliedDecisionOutcome[] = [];
+    if (result.outcome) out.push(result.outcome);
+    for (const o of result.flushed) out.push(o);
+    return out;
+  }
+
+  private async sendAck(rid: string, ack: Omit<AckDecisionRequest, 'nodeId'>): Promise<void> {
+    await this.client.postJson(
+      `${this.opts.controlUrl}/api/releases/${encodeURIComponent(rid)}/decisions/ack`,
+      { ...ack, nodeId: this.nodeId } satisfies AckDecisionRequest,
+    );
+  }
+
+  /**
+   * 重启/重连后把本节点已真实执行、但控制端可能仍 pending 的决定逐条补回执，
+   * 包括回退当时恢复的版本；已执行的回退只补回执、不重复执行。
+   */
+  async replayReceipts(): Promise<void> {
+    for (const rid of Object.keys(this.store.state.releases)) {
+      const state = this.store.state.releases[rid];
+      const log = Object.values(state.decisionLog ?? {});
+      if (log.length === 0) continue;
+      try {
+        for (const outcome of log.sort((a, b) => a.seq - b.seq)) {
+          await this.sendAck(rid, {
+            seq: outcome.seq,
+            applied: true,
+            appliedAt: outcome.appliedAt,
+            phase: outcome.phase,
+            restoredVersion: outcome.restoredVersion,
+          });
+        }
+      } catch {
+        // 控制端不可达：下次心跳重试
       }
     }
   }
@@ -707,8 +823,8 @@ export class NodeAgent {
 
     if (method === 'POST' && path === '/agent/decisions') {
       const rec = (await this.readJsonBody(req)) as DecisionRecord;
-      const outcome = await this.applyDecision(rec);
-      sendJson(res, 200, { ok: true, ...outcome });
+      const result = await this.applyDecision(rec);
+      sendJson(res, 200, result);
       return;
     }
 

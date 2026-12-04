@@ -480,6 +480,83 @@ async function main(): Promise<void> {
   });
 
   // ============================================================
+  // 场景 6：决策乱序生效 + 回执丢失两端重启补回
+  // ============================================================
+  await section('场景 6 ｜ 决定乱序到达仍按下发顺序生效；回执丢失后两端重启补回真实结果', async () => {
+    const { pack, segmentSize } = buildEqualTwoSegmentPack(256);
+    const harness = await ClusterHarness.create({ nodeIds: ['m1', 'm2'], transferDelayMs: 0, heartbeatIntervalMs: 60_000, quiet: true });
+    try {
+      const rid = (await harness.submit(pack, segmentSize, [{ id: 'b1', order: 1, nodeIds: ['m1', 'm2'] }])).releaseId;
+      const source = await harness.startSource(pack, segmentSize, rid);
+      for (const id of ['m1', 'm2']) {
+        await harness.assignToSourcePrefetch(id, source, rid, [0, 1]);
+        await harness.enableNode(rid, id);
+      }
+      source.setOnline(false);
+
+      // 乱序：先发 rollback(#1) 后发 resume(#2)，却先送 resume
+      const rb = harness.recordDecisionOnly(rid, { type: 'rollback', targetNodeId: 'm1' })[0];
+      const rs = harness.recordDecisionOnly(rid, { type: 'resume', targetNodeId: 'm1' })[0];
+      const early = await harness.dispatchDecisionRecord(rs);
+      check('后发 resume 先到：因缺前序未执行，推送不确认', early === false);
+      const stagedState = await harness.nodeRawState('m1', rid);
+      check('乱序决定被暂存且节点未提前改变阶段',
+        Object.keys(stagedState.stagedDecisions ?? {}).length === 1 && stagedState.phase === 'enabled' && stagedState.lastDecisionSeq === 0,
+        `staged=${Object.keys(stagedState.stagedDecisions ?? {}).length}, phase=${stagedState.phase}, seq=${stagedState.lastDecisionSeq}`);
+      check('控制端对未执行决定保持 pending',
+        harness.control.detail(rid).decisions.find((d) => d.seq === rs.seq)!.delivery.m1.status === 'pending');
+
+      const late = await harness.dispatchDecisionRecord(rb);
+      check('先发 rollback 到达后按 1→2 顺序生效并逐条确认', late === true);
+      const m1 = await harness.nodeRawState('m1', rid);
+      check('乱序后最终按序生效：回退恢复发布前规则',
+        m1.phase === 'rolled-back' && m1.effectiveVersion === BASELINE_PACK.version && m1.lastDecisionSeq === 2,
+        `phase=${m1.phase}, effective=${m1.effectiveVersion}`);
+      const d = harness.control.detail(rid).decisions;
+      check('回退回执带节点实际恢复的版本，且两条均 confirmed',
+        d.find((x) => x.seq === rb.seq)!.delivery.m1.status === 'confirmed' &&
+        d.find((x) => x.seq === rb.seq)!.delivery.m1.restoredVersion === BASELINE_PACK.version &&
+        d.find((x) => x.seq === rs.seq)!.delivery.m1.status === 'confirmed');
+      const dup = await harness.deliverDecisionDirect('m1', rb);
+      check('重复送达保留原执行结果（已执行标记、不重跑）', dup.alreadyApplied === true);
+
+      // 回执丢失：控制端关停期间节点执行回退，回执无处送达
+      const rid2 = rid;
+      await harness.stopNode('m2');
+      const rb2 = harness.recordDecisionOnly(rid2, { type: 'rollback', targetNodeId: 'm2', reason: '丢回执复现' })[0];
+      check('m2 离线下回退决定 pending', harness.control.detail(rid2).decisions.find((x) => x.seq === rb2.seq)!.delivery.m2.status === 'pending');
+      await harness.control.close();
+      await harness.startNode('m2', { waitForControl: false });
+      await harness.deliverDecisionDirect('m2', rb2);
+      const m2Before = await harness.nodeRawState('m2', rid2);
+      const appliedAt = m2Before.decisionLog?.[String(rb2.seq)]?.appliedAt;
+      check('控制端失联时节点本地执行回退并记录恢复版本',
+        m2Before.phase === 'rolled-back' && m2Before.decisionLog?.[String(rb2.seq)]?.restoredVersion === BASELINE_PACK.version);
+
+      await harness.restartControl();
+      await harness.waitFor(
+        () => Promise.resolve(harness.control.detail(rid2).decisions.find((x) => x.seq === rb2.seq)?.delivery.m2?.status === 'confirmed'),
+        6000,
+        '控制端重启后补回执',
+      );
+      const afterControl = harness.control.detail(rid2).decisions.find((x) => x.seq === rb2.seq)!.delivery.m2;
+      check('控制端重启后补回真实回执（含恢复版本，非 pending）',
+        afterControl.status === 'confirmed' && afterControl.restoredVersion === BASELINE_PACK.version && afterControl.phase === 'rolled-back',
+        JSON.stringify(afterControl));
+      await harness.restartNode('m2');
+      const afterNode = harness.control.detail(rid2).decisions.find((x) => x.seq === rb2.seq)!.delivery.m2;
+      const m2Log = (await harness.nodeRawState('m2', rid2)).decisionLog?.[String(rb2.seq)];
+      check('节点重启后仍确认同一条真实结果，已执行回退只补回执（执行时刻不变）',
+        afterNode.status === 'confirmed' && afterNode.restoredVersion === BASELINE_PACK.version && m2Log?.appliedAt === appliedAt,
+        `${appliedAt} → ${m2Log?.appliedAt}`);
+      check('两端重启后 m2 校验入口仍运行发布前规则',
+        (await harness.validateNode('m2', SAME_INPUT_BEFORE_AFTER)).version === BASELINE_PACK.version);
+    } finally {
+      await harness.closeAll();
+    }
+  });
+
+  // ============================================================
   // 汇总
   // ============================================================
   const totalMs = Date.now() - startedAt;

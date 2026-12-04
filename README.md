@@ -22,6 +22,12 @@ npm test           # = tsc 构建 + node dist/test/acceptance.js
 npm run fixture    # 重建 .data/fixture 并演练：等速接力 / 缺段等待与源恢复 / 暂停回退离线补做
 ```
 
+决策投递故障复现（乱序到达 / 回执丢失 + 两端先后重启，33 项检查，单命令 80 秒内）：
+
+```bash
+npm run reproduce:decisions
+```
+
 手动启动真实多进程集群（启动说明见下）：
 
 ```bash
@@ -44,9 +50,12 @@ bash scripts/stop-demo.sh
 | 每服务同时最多向一个对端传包，留资源给校验 | 节点级出站互斥锁（同一时刻一个外传任务）+ 规划器每发送者每轮至多一段；校验入口独立无锁 | 场景 1 并发外传断言 |
 | 当前批逐台启用；后批提前收包；前批全部实际生效后才切换 | `POST /api/releases/:id/enable {nodeId}` 逐台；控制端按 `batch.order` 实时校验前批所有节点 `phase=enabled & effectiveVersion=目标版本`，否则 409 `batch-gate` | 场景 1 |
 | 等速场景：两轮后当前批三节点全部 ready 并完成切换 | 确定性轮次规划器 `src/relay/planner.ts`（DFS 最优 + 大规模贪心兜底），实际调度见下表 | 场景 1 |
-| 暂停以节点确认收到决定为界；确认后可继续收包，恢复后才能切 | 决策带单调 seq，控制端推送并以节点回执写 `delivery.confirmed`；节点 `paused` 持久化，启用返回 409 `paused`；收包/接力不受影响 | 场景 4 |
+| 暂停以节点确认收到决定为界；确认后可继续收包，恢复后才能切 | 决策带发布内 `seq` 与每节点 `targetSeq`；控制端推送后按节点**真实执行结果**写 `delivery.confirmed`；节点 `paused` 持久化，启用返回 409 `paused`；收包/接力不受影响 | 场景 4 |
+| 同一发布发给同一节点的决定乱序到达，也按下发顺序生效 | 节点按每节点 `targetSeq` 严格有序：缺前序先暂存（`stagedDecisions`）不执行、控制端保持 pending；前序到达后按序执行并把暂存链一并补齐 | 场景 6 / 复现一 |
+| 逐条确认实际执行结果；未执行保持待确认；重复送达保留原结果；迟到回执不退回 | 控制端仅凭回执 `outcome` 置 confirmed；重复送达返回原 `decisionLog` 结果（含恢复版本）；`markPending`/ack 对已 confirmed 只增不减 | 场景 6 / 复现一 |
+| 回执丢失后两端先后重启补回每条真实结果（含回退恢复版本），已执行回退只补回执 | 节点持久化 `decisionLog`，心跳先补回执再拉决策；控制端心跳按快照对账回填 pending；已执行不再重跑 | 场景 6 / 复现二 |
 | 回退确认后恢复并保持发布前规则；失联也能本地切回，无需重写整包 | 节点启动即写基线不可变快照 `packs/<version>.pack.json`；回退只切换 active 指针；`POST /agent/releases/:id/local-rollback` 不依赖控制端 | 场景 5 |
-| 离线节点重连补做回退 | 决策日志持久化；节点心跳拉取 `decisions/pending?since=<seq>` 按序应用并 ack | 场景 5（真实停进程+重启） |
+| 离线节点重连补做回退 | 决策日志持久化；节点心跳拉取 `decisions/pending?since=<seq>` 按序应用并回执真实结果 | 场景 5（真实停进程+重启） |
 | SQLite 或本地文件持久化；控制端/服务重启接续 | 原子 JSON 状态 + JSONL 事件 + 分段文件；验收场景 3 重启控制端与节点、场景 5 离线重连；另用真实进程手工验证过 | 场景 3/5 |
 | 本地故障夹具 + 启动说明 + 一条测试命令 | `scripts/fault-fixture.ts`、`scripts/start-demo.sh`、本 README、`npm test` | — |
 
@@ -89,9 +98,10 @@ src/
   harness/ClusterHarness.ts# 本地故障夹具装配器（真实 HTTP、临时目录、停/重启、损坏注入）
 scripts/
   fault-fixture.ts         # 故障夹具演练（npm run fixture）
+  decision-fault-fixture.ts# 决策乱序/丢回执复现（npm run reproduce:decisions）
   submit-example.ts        # 向手动集群提交演示包并分发
   start-demo.sh / stop-demo.sh
-test/acceptance.ts         # 验收测试（npm test）
+test/acceptance.ts         # 验收测试（npm test，含场景 6：乱序生效 + 丢回执补回）
 examples/validate-same-input.json
 ```
 
@@ -154,11 +164,11 @@ node dist/src/node/main.js --id c1 --port 9101 --data-dir .data/nodes/c1 --contr
 <dataDir>/control/
   registry.json                 # 节点 id → baseUrl
   releases/<releaseId>.json     # 发布聚合：清单、批次、各节点最近上报、最近接力视图
-  decisions/<releaseId>.json    # 决策序列（seq、类型、目标、每节点投递确认状态）
+  decisions/<releaseId>.json    # 决策序列（seq、每节点下发序号 targetSeq、类型、目标、逐节点投递确认与真实执行结果）
   packages/<releaseId>.pack.bin # 提交时留存的整包（控制端可作发布源）
   control-events.jsonl          # 审计事件
 <dataDir>/nodes/<nodeId>/
-  node.json  state.json         # 配置 + 全部发布状态（have/corrupt/phase/版本水位/决策 seq）
+  node.json  state.json         # 配置 + 全部发布状态（have/corrupt/phase/版本水位/决策水位与执行日志）
   packs/<version>.pack.json     # 不可变规则包快照（基线 + 目标版；回退的本地锚点）
   segments/<releaseId>/seg-<i>.bin + seg-<i>.meta.json
   quarantine/<releaseId>/...    # 哈希不符被隔离的损坏分段
@@ -174,6 +184,7 @@ node dist/src/node/main.js --id c1 --port 9101 --data-dir .data/nodes/c1 --contr
 - **分段损坏**：改写 `nodes/<id>/segments/<rid>/seg-<i>.bin` 首字节后重启节点，启动巡检隔离并标记 `corrupt`，下一轮只补该段。
 - **节点离线**：停止节点进程；期间下发的决策在控制端为 `pending`；重启后节点心跳自动拉取并按序应用（离线补做回退）。
 - **控制端失联本地回退**：关闭控制端后直接 `POST http://<node>/agent/releases/<rid>/local-rollback`，节点凭本地基线快照切回。
+- **决策乱序 / 丢回执**：`npm run reproduce:decisions` 一条命令复现——后发决定先到时节点暂存等待前序；控制端关停期间节点执行回退使回执丢失，先后重启控制端与节点后凭 `decisionLog` 补回真实结果（含恢复版本）。
 - **并发外传**：同时向同一节点的 `/agent/relay/send` 发两个请求，出站互斥保证串行（验收场景 1 末有断言）。
 
 ## 设计说明

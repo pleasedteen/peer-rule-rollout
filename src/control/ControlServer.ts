@@ -7,6 +7,8 @@ import { HttpClient, readRawBody, sendJson, sendError, listenServer, closeServer
 import { writeFileAtomic } from '../shared/persistence';
 import { newId, nowIso } from '../shared/util';
 import type {
+  AppliedDecisionOutcome,
+  DecisionDelivery,
   DecisionRecord,
   DecisionType,
   NodeReleaseState,
@@ -16,6 +18,7 @@ import type {
 } from '../shared/types';
 import type {
   AckDecisionRequest,
+  ApplyDecisionResponse,
   ControlReleaseDetail,
   DecisionRequest,
   EnableNodeRequest,
@@ -212,6 +215,8 @@ export class ControlServer {
         if (rec && rec.batches.some((b) => b.nodeIds.includes(nodeId))) {
           rec.reported[nodeId] = state;
           this.store.saveRelease(rec);
+          // 节点实际执行过但控制端仍 pending 的决定 → 按真实结果补回执
+          this.recoverDeliveryFromSnapshot(rid, nodeId, state);
         }
       }
     }
@@ -221,6 +226,14 @@ export class ControlServer {
   // ------------------------------------------------------------- 决策
 
   async createDecision(rid: string, req: DecisionRequest): Promise<DecisionRecord[]> {
+    const records = this.recordDecision(rid, req);
+    // 主动推送；离线/乱序/缺前序的节点保留 pending，由节点重连后拉取按序补做
+    await this.dispatchRecorded(records);
+    return records;
+  }
+
+  /** 只记录决策（分配下发序号并落盘），不推送。供按任意顺序测试投递/乱序复现。 */
+  recordDecision(rid: string, req: DecisionRequest): DecisionRecord[] {
     const rec = this.requireRelease(rid);
     const type = req.type as DecisionType;
     if (!['pause', 'resume', 'rollback'].includes(type)) throw new ApiError(400, 'bad-decision', `未知决策类型 ${type}`);
@@ -240,8 +253,10 @@ export class ControlServer {
     const records: DecisionRecord[] = [];
     for (const targetNodeId of targets) {
       const seq = this.store.nextSeq(rid);
+      const targetSeq = this.store.nextTargetSeq(rid, targetNodeId);
       const record: DecisionRecord = {
         seq,
+        targetSeq,
         releaseId: rid,
         type,
         targetNodeId,
@@ -253,64 +268,168 @@ export class ControlServer {
       this.store.appendDecision(record);
       records.push(record);
     }
-    // 主动推送；离线节点保留 pending，由节点重连后拉取补做
-    await Promise.allSettled(records.map((r) => this.dispatchDecision(r)));
     return records;
   }
 
-  /** 把一条决策推给目标节点并依据确认结果更新投递状态（确认以节点回执为界） */
+  /** 按记录顺序推送（正常在线路径在本次操作内返回确认） */
+  async dispatchRecorded(records: DecisionRecord[]): Promise<void> {
+    await Promise.allSettled(records.map((r) => this.dispatchDecision(r)));
+  }
+
+  /** 把一条决策推给目标节点，并按节点真实执行结果更新投递状态（确认以实际执行为界） */
   async dispatchDecision(rec: DecisionRecord): Promise<boolean> {
     const nodeId = rec.targetNodeId;
     const reg = this.store.registry.get(nodeId);
     if (!reg) {
-      rec.delivery[nodeId] = { status: 'pending', error: 'node-not-registered' };
-      this.store.saveDecisions(rec.releaseId, this.store.decisions.get(rec.releaseId) ?? []);
+      this.markPending(rec, nodeId, 'node-not-registered');
       return false;
     }
     try {
-      const resp = await this.client.request<{ ok?: boolean; applied?: boolean; restoredVersion?: string; phase?: string; error?: string }>(
+      const resp = await this.client.request<ApplyDecisionResponse & { error?: string }>(
         `${reg.baseUrl}/agent/decisions`,
         { method: 'POST', body: rec, timeoutMs: 8000 },
       );
       const body = resp.json;
       if (resp.status === 200 && body?.ok) {
-        rec.delivery[nodeId] = {
-          status: 'confirmed',
-          confirmedAt: nowIso(),
-          appliedSeq: rec.seq,
-          restoredVersion: body.restoredVersion,
-        };
-        this.store.saveDecisions(rec.releaseId, this.store.decisions.get(rec.releaseId) ?? []);
-        this.store.event({ kind: 'decision-confirmed', seq: rec.seq, type: rec.type, nodeId, restored: body.restoredVersion });
-        return true;
+        const result = this.reconcileApplied(rec.releaseId, body);
+        this.store.event({
+          kind: result ? 'decision-confirmed' : 'decision-staged',
+          seq: rec.seq,
+          type: rec.type,
+          nodeId,
+          restored: result?.restoredVersion,
+        });
+        return !!result;
       }
-      rec.delivery[nodeId] = { status: 'pending', error: body?.error ?? `HTTP ${resp.status}` };
-      this.store.saveDecisions(rec.releaseId, this.store.decisions.get(rec.releaseId) ?? []);
+      this.markPending(rec, nodeId, body?.error ?? `HTTP ${resp.status}`);
       return false;
     } catch (err) {
-      rec.delivery[nodeId] = { status: 'pending', error: (err as Error).message };
-      this.store.saveDecisions(rec.releaseId, this.store.decisions.get(rec.releaseId) ?? []);
+      this.markPending(rec, nodeId, (err as Error).message);
       return false;
     }
+  }
+
+  /**
+   * 依据节点回执落地投递状态。只增不减、不倒退：
+   *  - outcome 存在 → 记为 confirmed，并写入节点实际执行结果（phase/restoredVersion）；
+   *  - 无 outcome（乱序暂存）→ 保持 pending，绝不把已 confirmed 退回 pending；
+   *  - 若该决定先前已 confirmed，保留原执行结果，迟到回执不覆盖。
+   * 返回请求决定最终对应的投递记录（confirmed 时非空）。
+   */
+  private reconcileApplied(rid: string, body: ApplyDecisionResponse): DecisionDelivery | null {
+    const list = this.store.decisions.get(rid) ?? [];
+    let changed = false;
+    const apply = (outcome: AppliedDecisionOutcome): DecisionDelivery | null => {
+      const rec = list.find((d) => d.seq === outcome.seq);
+      if (!rec) return null;
+      const nodeId = rec.targetNodeId;
+      const prev = rec.delivery[nodeId] ?? { status: 'pending' };
+      if (prev.status === 'confirmed') return prev; // 已确认：保留首次执行结果
+      const next: DecisionDelivery = {
+        status: 'confirmed',
+        confirmedAt: nowIso(),
+        appliedAt: outcome.appliedAt,
+        appliedSeq: outcome.seq,
+        phase: outcome.phase,
+        restoredVersion: outcome.restoredVersion,
+      };
+      rec.delivery[nodeId] = next;
+      changed = true;
+      return next;
+    };
+    let result: DecisionDelivery | null = null;
+    if (body.outcome) result = apply(body.outcome);
+    for (const outcome of body.flushed ?? []) {
+      const r = apply(outcome);
+      if (body.outcome && outcome.seq === body.outcome.seq) result = r;
+    }
+    if (changed) this.store.saveDecisions(rid, list);
+    return result;
+  }
+
+  private markPending(rec: DecisionRecord, nodeId: string, error: string): void {
+    const prev = rec.delivery[nodeId];
+    if (prev?.status === 'confirmed' || prev?.status === 'failed') {
+      // 已确认的决定不得退回待确认：迟到失败/超时只记录错误，不改状态
+      if (prev.error !== error) {
+        rec.delivery[nodeId] = { ...prev, error };
+        this.store.saveDecisions(rec.releaseId, this.store.decisions.get(rec.releaseId) ?? []);
+      }
+      return;
+    }
+    rec.delivery[nodeId] = { status: 'pending', error };
+    this.store.saveDecisions(rec.releaseId, this.store.decisions.get(rec.releaseId) ?? []);
   }
 
   ackDecision(rid: string, body: AckDecisionRequest): DecisionRecord {
     const list = this.store.decisions.get(rid) ?? [];
     const rec = list.find((d) => d.seq === body.seq && d.targetNodeId === body.nodeId);
     if (!rec) throw new ApiError(404, 'decision-not-found', `决策 #${body.seq} for ${body.nodeId} 不存在`);
-    rec.delivery[body.nodeId] = {
-      status: body.applied ? 'confirmed' : 'failed',
-      confirmedAt: nowIso(),
-      appliedSeq: body.seq,
-      restoredVersion: body.restoredVersion,
-      error: body.error,
-    };
-    this.store.saveDecisions(rid, list);
+    const prev = rec.delivery[body.nodeId] ?? { status: 'pending' as const };
+    if (body.applied) {
+      // 回执只确认真实执行结果；已确认的保留首次结果，迟到回执不覆盖
+      if (prev.status !== 'confirmed') {
+        rec.delivery[body.nodeId] = {
+          status: 'confirmed',
+          confirmedAt: nowIso(),
+          appliedAt: body.appliedAt,
+          appliedSeq: body.seq,
+          phase: body.phase,
+          restoredVersion: body.restoredVersion,
+        };
+        this.store.saveDecisions(rid, list);
+      }
+    } else if (prev.status !== 'confirmed' && prev.status !== 'failed' && prev.error !== body.error) {
+      // applied=false（乱序暂存/未执行）：保持待确认，绝不让已确认倒退
+      rec.delivery[body.nodeId] = { status: 'pending', error: body.error };
+      this.store.saveDecisions(rid, list);
+    }
     return rec;
   }
 
+  /**
+   * 该节点还没被确认执行的决定（按 targetSeq 升序）。
+   * 已确认的无需重推，避免重复送达改变节点状态；未执行的保持待确认。
+   */
   pendingDecisions(rid: string, nodeId: string, since: number): DecisionRecord[] {
-    return (this.store.decisions.get(rid) ?? []).filter((d) => d.targetNodeId === nodeId && d.seq > since);
+    return (this.store.decisions.get(rid) ?? [])
+      .filter((d) => d.targetNodeId === nodeId && (d.targetSeq ?? d.seq) > since)
+      .filter((d) => (d.delivery[nodeId]?.status ?? 'pending') !== 'confirmed')
+      .sort((a, b) => (a.targetSeq ?? a.seq) - (b.targetSeq ?? b.seq));
+  }
+
+  /**
+   * 节点重连/重启后的回执补齐：把它实际执行过、但控制端仍为 pending 的决定
+   * 按真实结果回填（包括回退当时恢复的版本）。重复送达保持原结果。
+   */
+  recoverDeliveryFromSnapshot(rid: string, nodeId: string, snapshot?: NodeReleaseState): void {
+    if (!snapshot) return;
+    const log = snapshot.decisionLog ?? {};
+    const stage = snapshot.stagedDecisions ?? {};
+    if (Object.keys(log).length === 0 && Object.keys(stage).length === 0) return;
+    const list = this.store.decisions.get(rid) ?? [];
+    let changed = false;
+    for (const rec of list) {
+      if (rec.targetNodeId !== nodeId) continue;
+      if (rec.delivery[nodeId]?.status === 'confirmed') continue;
+      const outcome = log[String(rec.seq)];
+      if (outcome) {
+        rec.delivery[nodeId] = {
+          status: 'confirmed',
+          confirmedAt: nowIso(),
+          appliedAt: outcome.appliedAt,
+          appliedSeq: rec.seq,
+          phase: outcome.phase,
+          restoredVersion: outcome.restoredVersion,
+        };
+        changed = true;
+      } else if (!stage[String(rec.seq)] && rec.delivery[nodeId]?.status === 'failed') {
+        // 节点既无执行记录、也未暂存，保持 pending 待重试
+        rec.delivery[nodeId] = { status: 'pending' };
+        changed = true;
+      }
+    }
+    if (changed) this.store.saveDecisions(rid, list);
   }
 
   detail(rid: string): ControlReleaseDetail {
@@ -480,7 +599,7 @@ export class ControlServer {
       const rid = decodeURIComponent(m[1]);
       const body = (await this.readJson(req)) as AckDecisionRequest;
       const rec = this.ackDecision(rid, body);
-      sendJson(res, 200, { ok: true, seq: rec.seq });
+      sendJson(res, 200, { ok: true, seq: rec.seq, delivery: rec.delivery[body.nodeId] });
       return;
     }
 

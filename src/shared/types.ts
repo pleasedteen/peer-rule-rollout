@@ -112,12 +112,28 @@ export interface NodeReleaseState {
   /** 是否已确认暂停决定 */
   paused: boolean;
   phase: NodePhase;
-  /** 已按序应用到的控制端决策序号 */
+  /** 已按序应用到的控制端决策序号（连续水位，只增不减） */
   lastDecisionSeq: number;
+  /** 已实际执行决策的结果日志（按 seq 持久化）：重复投递/重启后补回执的事实来源 */
+  decisionLog?: Record<string, AppliedDecisionOutcome>;
+  /** 乱序到达、尚缺前序而未执行的决定：按 seq 暂存，前序补齐后按序生效 */
+  stagedDecisions?: Record<string, DecisionRecord>;
+  /** 暂停前所处阶段，恢复时原样还原（已启用节点暂停后再恢复仍是已启用） */
+  phaseBeforePause?: NodePhase;
   rollbackSeq?: number;
   rollbackSource?: 'decision' | 'local';
   lastError?: string;
   updatedAt: string;
+}
+
+/** 节点对一条决策的真实执行结果（持久化，用于重复投递与丢失回执后的补回执） */
+export interface AppliedDecisionOutcome {
+  seq: number;
+  type: DecisionType;
+  appliedAt: string;
+  phase: NodePhase;
+  /** 回退决策当时实际恢复到的版本；暂停/恢复为空 */
+  restoredVersion?: string;
 }
 
 export interface NodeSnapshot {
@@ -130,13 +146,24 @@ export interface NodeSnapshot {
 export interface DecisionDelivery {
   status: 'pending' | 'confirmed' | 'failed';
   confirmedAt?: string;
+  /** 节点实际执行该决定的时刻（接收回执时原样记录，重复投递不刷新） */
+  appliedAt?: string;
   appliedSeq?: number;
+  /** 回退决定执行后实际恢复到的版本（重复送达/补回执时保持原值） */
   restoredVersion?: string;
+  /** 节点执行后的发布阶段（暂停/恢复/回退的真实结果） */
+  phase?: NodePhase;
   error?: string;
 }
 
 export interface DecisionRecord {
+  /** 发布内全局决策序号（仅作唯一标识与审计） */
   seq: number;
+  /**
+   * 该目标节点专属的下发序号：同一节点上的决定按此严格递增。
+   * 节点据此识别乱序到达（缺少前序时暂存，前序补齐后按序生效）。
+   */
+  targetSeq?: number;
   releaseId: string;
   type: DecisionType;
   /** 目标节点（批次决定会展开成每节点一条记录） */

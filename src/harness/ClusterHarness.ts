@@ -7,7 +7,7 @@ import { SourceServer } from '../source/SourceServer';
 import { RelayRunner } from '../relay/RelayRunner';
 import { HttpClient } from '../shared/http';
 import { pickFreePort, sleep } from '../shared/util';
-import type { BatchSpec, RulePack, ValidateInput, ValidateResult, RoundReport } from '../shared/types';
+import type { BatchSpec, DecisionRecord, NodeReleaseState, RulePack, ValidateInput, ValidateResult, RoundReport } from '../shared/types';
 import type { DecisionRequest, SubmitReleaseDto } from '../shared/protocol';
 
 export interface HarnessNode {
@@ -97,7 +97,7 @@ export class ClusterHarness {
     return this.node(id).agent.baseUrl;
   }
 
-  async startNode(id: string): Promise<HarnessNode> {
+  async startNode(id: string, opts: { waitForControl?: boolean } = {}): Promise<HarnessNode> {
     const dataDir = join(this.root, 'nodes', id);
     const agent = new NodeAgent({
       nodeId: id,
@@ -112,7 +112,7 @@ export class ClusterHarness {
     await agent.start();
     const hn: HarnessNode = { id, agent, dataDir };
     this.nodes.set(id, hn);
-    if (this.autoHeartbeat) await this.waitForRegistry([id], 3000);
+    if (this.autoHeartbeat && (opts.waitForControl ?? true)) await this.waitForRegistry([id], 3000);
     return hn;
   }
 
@@ -205,6 +205,33 @@ export class ClusterHarness {
 
   async decision(rid: string, req: DecisionRequest) {
     return await this.control.createDecision(rid, req);
+  }
+
+  /** 只记录决策（不推送），用于按任意顺序复现乱序投递 */
+  recordDecisionOnly(rid: string, req: DecisionRequest) {
+    return this.control.recordDecision(rid, req);
+  }
+
+  /** 按指定顺序把已记录的决策逐条推送给节点（可乱序） */
+  async dispatchDecisionRecord(rec: DecisionRecord): Promise<boolean> {
+    return await this.control.dispatchDecision(rec);
+  }
+
+  /** 直接投递到节点决策入口（绕过控制端），等价于控制端推送但回执未送达控制端 */
+  async deliverDecisionDirect(nodeId: string, rec: DecisionRecord): Promise<{ applied: boolean; alreadyApplied?: boolean; phase?: string }> {
+    const resp = await this.http.postJson<{ ok: boolean; applied: boolean; alreadyApplied?: boolean; phase?: string; error?: string }>(
+      `${this.baseUrlOf(nodeId)}/agent/decisions`,
+      rec,
+    );
+    if (resp.status !== 200 || !resp.json?.ok) throw new Error(`节点 ${nodeId} 直接投递决策失败: ${resp.status} ${resp.text}`);
+    return resp.json;
+  }
+
+  /** 直接读取节点持久化发布状态（含决策执行日志/暂存），不依赖控制端 */
+  async nodeRawState(nodeId: string, rid: string): Promise<NodeReleaseState> {
+    const resp = await this.http.get<{ ok: boolean; state: NodeReleaseState }>(`${this.baseUrlOf(nodeId)}/agent/releases/${encodeURIComponent(rid)}/state`);
+    if (resp.status !== 200 || !resp.json?.ok) throw new Error(`节点 ${nodeId} 状态读取失败: ${resp.status} ${resp.text}`);
+    return resp.json.state;
   }
 
   async nodeState(nodeId: string, rid: string) {
