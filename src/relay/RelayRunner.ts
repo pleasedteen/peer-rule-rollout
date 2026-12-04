@@ -1,4 +1,3 @@
-import { HttpClient } from '../shared/http';
 import { sleep, nowIso } from '../shared/util';
 import { planRound, type PlannerNodeState } from './planner';
 import type { ExecutedTransfer, NodeReleaseState, RoundReport } from '../shared/types';
@@ -8,6 +7,8 @@ export interface RunRoundOptions {
   /** 轮间节拍（毫秒），用于等速场景的可读 pacing；传输本身的等速延迟在节点侧 */
   roundGapMs?: number;
   onRound?: (report: RoundReport) => void;
+  /** 故障注入：接收端落盘后丢弃回执（本轮结果保持待确认，用于验证重连补记） */
+  simulateReceiptLoss?: boolean;
 }
 
 export interface RunUntilResult {
@@ -24,8 +25,6 @@ export interface RunUntilResult {
  *  - 一轮内不同发送者并发；同一发送者规划中至多一段（节点侧还有出站互斥兜底）。
  */
 export class RelayRunner {
-  private readonly client = new HttpClient(20_000);
-
   constructor(private readonly control: ControlServer, private readonly log: (line: string) => void = () => {}) {}
 
   /** 从节点实时状态构造规划输入 */
@@ -70,41 +69,17 @@ export class RelayRunner {
       this.log(`[relay]   等待补齐：${u.nodeId} 缺段#${u.index}，集群内暂无完好副本`);
     }
 
+    const startedAtIso = new Date(startedAt).toISOString();
     const executed: ExecutedTransfer[] = await Promise.all(
-      plan.transfers.map(async (t): Promise<ExecutedTransfer> => {
-        const reg = this.control.store.registry.get(t.from);
-        const toReg = this.control.store.registry.get(t.to);
-        if (!reg || !toReg) {
-          return { ...t, ok: false, error: '节点未注册' };
-        }
-        try {
-          const resp = await this.client.request<{
-            ok: boolean;
-            receiver?: { ready?: boolean; phase?: string };
-            error?: string;
-          }>(`${reg.baseUrl}/agent/relay/send`, {
-            method: 'POST',
-            body: {
-              toBaseUrl: toReg.baseUrl,
-              releaseId: rid,
-              index: t.index,
-            },
-            timeoutMs: 15_000,
-          });
-          if (resp.status !== 200 || !resp.json?.ok) {
-            return { ...t, ok: false, error: `HTTP ${resp.status} ${resp.text.slice(0, 160)}` };
-          }
-          return { ...t, ok: true, ready: resp.json.receiver?.ready };
-        } catch (err) {
-          return { ...t, ok: false, error: (err as Error).message };
-        }
-      }),
+      plan.transfers.map((t) =>
+        this.control.executeDelivery(rid, round, t, { simulateReceiptLoss: opts.simulateReceiptLoss, startedAt: startedAtIso }),
+      ),
     );
 
-    const failed = executed.filter((e) => !e.ok);
-    if (failed.length > 0) {
-      for (const f of failed) this.log(`[relay]   传输失败 ${f.from}→${f.to} #${f.index}: ${f.error}`);
-    }
+    const failed = executed.filter((e) => e.outcome === 'failed');
+    for (const f of failed) this.log(`[relay]   明确失败 ${f.from}→${f.to} #${f.index}: ${f.error}`);
+    const pending = executed.filter((e) => e.outcome === 'pending');
+    for (const p of pending) this.log(`[relay]   结果待确认 ${p.from}→${p.to} #${p.index}：接收端回执未到达，待重连补记`);
 
     if (opts.roundGapMs) await sleep(opts.roundGapMs);
     const report: RoundReport = {
@@ -112,6 +87,8 @@ export class RelayRunner {
       planned: plan.transfers,
       executed,
       unfulfillable: plan.unfulfillable,
+      /** 本轮交付台账摘要（新落盘/接收端已有/明确失败/待确认） */
+      deliverySummary: this.control.deliveryLedger.queryRound(rid, round)?.counts,
       startedAt: new Date(startedAt).toISOString(),
       finishedAt: nowIso(),
       elapsedMs: Date.now() - startedAt,

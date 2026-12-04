@@ -175,7 +175,96 @@ export interface PlannedTransfer {
   from: string;
   to: string;
   index: number;
-  reason: 'missing' | 'corrupt';
+  /** missing=补缺段；corrupt=损坏补传；replay=同一段的再次交付（重复命中演练） */
+  reason: 'missing' | 'corrupt' | 'replay';
+}
+
+/**
+ * 单次传段交付的结果：
+ *  - new        新落盘：接收端此前没有该段，本次已校验落盘（回执已确认）
+ *  - duplicate  接收端已有：接收端已持有一致分段，本次幂等命中
+ *  - failed     明确失败：发送端/接收端明确报告失败（无副本、哈希不符、节点不可达等）
+ *  - pending    待确认：接收端可能已落盘，但回执未到达调度方；等待接收端回执补记
+ */
+export type DeliveryOutcome = 'new' | 'duplicate' | 'failed' | 'pending';
+
+export interface DeliveryCounts {
+  new: number;
+  duplicate: number;
+  failed: number;
+  pending: number;
+}
+
+/** 控制端按“发布 + 轮次”持久化的单条传段记录 */
+export interface DeliveryRecord {
+  deliveryId: string;
+  releaseId: string;
+  round: number;
+  /** 对同一 (接收节点, 分段) 的第几次交付（从 1 起，后续交付/重复命中各自递增） */
+  attempt: number;
+  from: string;
+  to: string;
+  index: number;
+  reason: 'missing' | 'corrupt' | 'replay';
+  status: DeliveryOutcome;
+  /** 结果来源：sender-response=调度即时确认；receiver-receipt=接收端回执补记 */
+  outcomeSource?: 'sender-response' | 'receiver-receipt';
+  duplicate?: boolean;
+  ready?: boolean;
+  sha256?: string;
+  error?: string;
+  startedAt: string;
+  confirmedAt?: string;
+  /** 由接收端回执补记到原轮的时间（与 confirmedAt 同刻，单独保留便于审计） */
+  backfilledAt?: string;
+  /** 接收端回执中记录的落盘时间 */
+  receiptAt?: string;
+}
+
+export interface DeliveryRoundRecord {
+  releaseId: string;
+  round: number;
+  records: DeliveryRecord[];
+  updatedAt: string;
+}
+
+export interface DeliveryRoundIndexEntry {
+  round: number;
+  total: number;
+  counts: DeliveryCounts;
+  updatedAt: string;
+}
+
+/** 发布级交付台账索引：轮次摘要 + 每 (接收节点, 分段) 的交付尝试计数 */
+export interface DeliveryIndex {
+  releaseId: string;
+  rounds: DeliveryRoundIndexEntry[];
+  attemptsByTarget: Record<string, number>;
+  updatedAt: string;
+}
+
+/** 接收端落盘回执：节点本地持久化，重连后上报控制端补记原轮 */
+export interface DeliveryReceipt {
+  deliveryId: string;
+  releaseId: string;
+  round: number;
+  from: string;
+  to: string;
+  index: number;
+  outcome: 'new' | 'duplicate';
+  sha256: string;
+  persistedAt: string;
+  syncedAt?: string;
+}
+
+/** 按发布 + 轮次查询传段结果的返回体（read 反映本次查询读取量） */
+export interface DeliveryRoundQuery {
+  releaseId: string;
+  round: number;
+  counts: DeliveryCounts;
+  total: number;
+  records: DeliveryRecord[];
+  read: { files: string[]; records: number };
 }
 
 export interface RoundReport {
@@ -183,6 +272,8 @@ export interface RoundReport {
   planned: PlannedTransfer[];
   executed: ExecutedTransfer[];
   unfulfillable: UnfulfillableNeed[];
+  /** 本轮控制端交付台账摘要（新落盘/接收端已有/明确失败/待确认） */
+  deliverySummary?: DeliveryCounts;
   startedAt: string;
   finishedAt: string;
   elapsedMs: number;
@@ -191,10 +282,16 @@ export interface RoundReport {
 
 export interface ExecutedTransfer extends PlannedTransfer {
   ok: boolean;
+  /** 调度方的即时判定结果；ok=true 时为 new/duplicate，ok=false 时为 failed/pending */
+  outcome?: DeliveryOutcome;
   duplicate?: boolean;
   sha256?: string;
   ready?: boolean;
   error?: string;
+  /** 本轮交付记录 id（控制端按发布+轮次持久化） */
+  deliveryId?: string;
+  /** 接收端是否直接返回了回执；false 时结果保持 pending 等待回执补记 */
+  receiptReceived?: boolean;
 }
 
 export interface UnfulfillableNeed {
@@ -213,6 +310,6 @@ export interface ClusterCheckResult {
 export interface RelayStatusView {
   round: number;
   at: string;
-  transfers: { from: string; to: string; index: number; ok: boolean; error?: string }[];
+  transfers: { from: string; to: string; index: number; ok: boolean; outcome?: DeliveryOutcome; error?: string }[];
   unfulfillable: UnfulfillableNeed[];
 }

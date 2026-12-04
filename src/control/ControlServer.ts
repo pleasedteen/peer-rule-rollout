@@ -2,6 +2,7 @@ import http from 'node:http';
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { ControlStore } from './ControlStore';
+import { DeliveryLedger } from './DeliveryLedger';
 import { buildReleasePackage } from '../node/NodeStore';
 import { HttpClient, readRawBody, sendJson, sendError, listenServer, closeServer } from '../shared/http';
 import { writeFileAtomic } from '../shared/persistence';
@@ -9,7 +10,12 @@ import { newId, nowIso } from '../shared/util';
 import type {
   DecisionRecord,
   DecisionType,
+  DeliveryReceipt,
+  DeliveryRecord,
+  DeliveryRoundQuery,
+  ExecutedTransfer,
   NodeReleaseState,
+  PlannedTransfer,
   RegisteredNode,
   ReleaseRecord,
   RoundReport,
@@ -20,6 +26,7 @@ import type {
   DecisionRequest,
   EnableNodeRequest,
   HeartbeatRequest,
+  ReceiptSyncRequest,
   RegisterNodeRequest,
   SubmitReleaseDto,
 } from '../shared/protocol';
@@ -45,6 +52,7 @@ export interface AssignmentResult {
 
 export class ControlServer {
   readonly store: ControlStore;
+  readonly deliveryLedger: DeliveryLedger;
   private server: http.Server | null = null;
   private client = new HttpClient(10_000);
   baseUrl = '';
@@ -53,6 +61,7 @@ export class ControlServer {
 
   constructor(private readonly opts: ControlServerOptions) {
     this.store = new ControlStore(opts.dataDir);
+    this.deliveryLedger = new DeliveryLedger(join(opts.dataDir, 'deliveries'));
     this.log = opts.log ?? (() => {});
   }
 
@@ -350,10 +359,129 @@ export class ControlServer {
     rec.relayStatus = {
       round: report.round,
       at: report.finishedAt,
-      transfers: report.executed.map((e) => ({ from: e.from, to: e.to, index: e.index, ok: e.ok, error: e.error })),
+      transfers: report.executed.map((e) => ({ from: e.from, to: e.to, index: e.index, ok: e.ok, outcome: e.outcome, error: e.error })),
       unfulfillable: report.unfulfillable,
     };
     this.store.saveRelease(rec);
+  }
+
+  // ------------------------------------------------------------- 交付台账：按发布 + 轮次查询
+
+  /**
+   * 执行单次传段交付并登记台账（供轮次调度器与“后续交付”接口共用）。
+   *  - 预留一条 pending 记录（同一 (接收节点,分段) 的 attempt 单调递增）；
+   *  - 收到接收端回执 → new/duplicate；对端明确拒绝 → failed；回执丢失 → pending。
+   */
+  async executeDelivery(rid: string, round: number, transfer: PlannedTransfer, opts: { simulateReceiptLoss?: boolean; startedAt?: string } = {}): Promise<ExecutedTransfer> {
+    const reg = this.store.registry.get(transfer.from);
+    const toReg = this.store.registry.get(transfer.to);
+    const reserved = this.deliveryLedger.reserve(rid, round, transfer, opts.startedAt);
+    const base: ExecutedTransfer = { ...transfer, ok: false, deliveryId: reserved.deliveryId };
+    if (!reg || !toReg) {
+      const error = '节点未注册';
+      this.deliveryLedger.markOutcome(rid, round, reserved.deliveryId, { status: 'failed', error, outcomeSource: 'sender-response' });
+      return { ...base, outcome: 'failed', error };
+    }
+    let resp: { status: number; json: { ok?: boolean; outcome?: ExecutedTransfer['outcome']; receiptReceived?: boolean; ready?: boolean; sha256?: string; receiverPersistedAt?: string; error?: string } | null; text: string };
+    try {
+      resp = await this.client.request(`${reg.baseUrl}/agent/relay/send`, {
+        method: 'POST',
+        body: {
+          toBaseUrl: toReg.baseUrl,
+          releaseId: rid,
+          index: transfer.index,
+          reason: transfer.reason,
+          deliveryId: reserved.deliveryId,
+          round,
+          ...(opts.simulateReceiptLoss ? { simulateReceiptLoss: true } : {}),
+        },
+        timeoutMs: 15_000,
+      });
+    } catch (err) {
+      const error = `回执未收到，结果待确认: ${(err as Error).message}`;
+      this.deliveryLedger.markOutcome(rid, round, reserved.deliveryId, { status: 'pending', error, outcomeSource: 'sender-response' });
+      return { ...base, outcome: 'pending', receiptReceived: false, error };
+    }
+    const body = resp.json;
+    if (resp.status !== 200 || !body?.ok) {
+      // 发送端整体失败：若其判定为 pending（回执丢失），控制端同样保持待确认
+      const outcome = body?.outcome === 'pending' ? 'pending' : 'failed';
+      const error = body?.error ?? `HTTP ${resp.status} ${resp.text.slice(0, 160)}`;
+      this.deliveryLedger.markOutcome(rid, round, reserved.deliveryId, { status: outcome, error, outcomeSource: 'sender-response' });
+      return { ...base, outcome, receiptReceived: body?.receiptReceived ?? outcome === 'failed', error };
+    }
+    const outcome = body.outcome === 'duplicate' ? 'duplicate' : 'new';
+    this.deliveryLedger.markOutcome(rid, round, reserved.deliveryId, {
+      status: outcome,
+      duplicate: outcome === 'duplicate',
+      ready: body.ready,
+      sha256: body.sha256,
+      receiptAt: body.receiverPersistedAt,
+      outcomeSource: 'sender-response',
+    });
+    return { ...base, ok: true, outcome, duplicate: outcome === 'duplicate', ready: body.ready, sha256: body.sha256, receiptReceived: true };
+  }
+
+  /**
+   * 同一段的一次“后续交付”（重复命中 / 主动重放），单独成条记录到指定轮次。
+   * 供运维演练或对账使用；已确认的旧轮记录不受影响。
+   */
+  async redeliver(rid: string, body: { from: string; to: string; index: number; round?: number; reason?: PlannedTransfer['reason']; simulateReceiptLoss?: boolean }): Promise<{ record?: DeliveryRecord; executed: ExecutedTransfer; round: number }> {
+    const rec = this.requireRelease(rid);
+    const round = body.round ?? (this.deliveryLedger.listRounds(rid).reduce((m, r) => Math.max(m, r.round), 0) + 1);
+    const meta = rec.manifest.segments.find((s) => s.index === body.index);
+    if (!meta) throw new ApiError(400, 'bad-request', `分段下标 ${body.index} 不在清单中`);
+    if (!rec.batches.some((b) => b.nodeIds.includes(body.to))) throw new ApiError(400, 'bad-request', `节点 ${body.to} 不属于发布 ${rid}`);
+    const transfer: PlannedTransfer = { from: body.from, to: body.to, index: body.index, reason: body.reason ?? 'replay' };
+    const executed = await this.executeDelivery(rid, round, transfer, { simulateReceiptLoss: body.simulateReceiptLoss });
+    const record = this.deliveryLedger.queryRound(rid, round)?.records.find((r) => r.deliveryId === executed.deliveryId);
+    this.store.event({ kind: 'redeliver', releaseId: rid, round, deliveryId: executed.deliveryId, to: body.to, index: body.index, outcome: executed.outcome });
+    return { record, executed, round };
+  }
+
+  /** 按发布 + 轮次查询每次传段结果（新落盘/接收端已有/明确失败/待确认） */
+  queryDeliveryRound(rid: string, round: number): DeliveryRoundQuery {
+    this.requireRelease(rid);
+    const query = this.deliveryLedger.queryRound(rid, round);
+    if (!query) throw new ApiError(404, 'delivery-round-not-found', `发布 ${rid} 第 ${round} 轮尚无传段记录`);
+    return query;
+  }
+
+  deliveryRounds(rid: string) {
+    this.requireRelease(rid);
+    return this.deliveryLedger.listRounds(rid);
+  }
+
+  /**
+   * 接收端回执上报：把仍未确认（pending）的交付结果补记到原轮。
+   * 重复上报幂等；已确认结论保持不变。
+   */
+  syncDeliveryReceipts(body: ReceiptSyncRequest): { accepted: string[]; backfilled: string[] } {
+    if (!body?.nodeId) throw new ApiError(400, 'bad-request', '回执上报需要 nodeId');
+    const receipts = Array.isArray(body.receipts) ? body.receipts : [];
+    const accepted: string[] = [];
+    const backfilled: string[] = [];
+    for (const receipt of receipts) {
+      if (!receipt?.deliveryId || !receipt.releaseId) continue;
+      if (!this.store.releases.has(receipt.releaseId)) continue; // 未知发布的回执不落账
+      const result = this.deliveryLedger.applyReceipt(receipt as DeliveryReceipt);
+      if (result.result === 'ignored') continue;
+      accepted.push(receipt.deliveryId);
+      if (result.result === 'backfilled' || result.result === 'created') {
+        backfilled.push(receipt.deliveryId);
+        this.store.event({
+          kind: 'delivery-backfilled',
+          releaseId: receipt.releaseId,
+          round: receipt.round,
+          deliveryId: receipt.deliveryId,
+          index: receipt.index,
+          outcome: receipt.outcome,
+          nodeId: body.nodeId,
+        });
+        this.log(`[control] 回执补记 ${receipt.releaseId} 第 ${receipt.round} 轮 ${receipt.deliveryId}（段#${receipt.index} ${receipt.outcome}）`);
+      }
+    }
+    return { accepted, backfilled };
   }
 
   // ------------------------------------------------------------- 逐台启用 + 批次闸门
@@ -504,6 +632,35 @@ export class ControlServer {
       const rid = decodeURIComponent(m[1]);
       this.requireRelease(rid);
       sendJson(res, 200, { ok: true, decisions: this.store.decisions.get(rid) ?? [] });
+      return;
+    }
+
+    if (method === 'POST' && (m = p.match(/^\/api\/releases\/([^/]+)\/redeliver$/))) {
+      const rid = decodeURIComponent(m[1]);
+      const body = (await this.readJson(req)) as { from: string; to: string; index: number; round?: number; reason?: PlannedTransfer['reason']; simulateReceiptLoss?: boolean };
+      const result = await this.redeliver(rid, body);
+      sendJson(res, 200, { ok: true, round: result.round, record: result.record, executed: result.executed });
+      return;
+    }
+
+    if (method === 'POST' && p === '/api/delivery-receipts') {
+      const body = (await this.readJson(req)) as ReceiptSyncRequest;
+      const result = this.syncDeliveryReceipts(body);
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+
+    if (method === 'GET' && (m = p.match(/^\/api\/releases\/([^/]+)\/rounds\/(\d+)$/))) {
+      const rid = decodeURIComponent(m[1]);
+      const round = Number(m[2]);
+      const query = this.queryDeliveryRound(rid, round);
+      sendJson(res, 200, { ok: true, query });
+      return;
+    }
+
+    if (method === 'GET' && (m = p.match(/^\/api\/releases\/([^/]+)\/delivery-rounds$/))) {
+      const rid = decodeURIComponent(m[1]);
+      sendJson(res, 200, { ok: true, releaseId: rid, rounds: this.deliveryRounds(rid) });
       return;
     }
 

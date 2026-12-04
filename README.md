@@ -48,6 +48,10 @@ bash scripts/stop-demo.sh
 | 回退确认后恢复并保持发布前规则；失联也能本地切回，无需重写整包 | 节点启动即写基线不可变快照 `packs/<version>.pack.json`；回退只切换 active 指针；`POST /agent/releases/:id/local-rollback` 不依赖控制端 | 场景 5 |
 | 离线节点重连补做回退 | 决策日志持久化；节点心跳拉取 `decisions/pending?since=<seq>` 按序应用并 ack | 场景 5（真实停进程+重启） |
 | SQLite 或本地文件持久化；控制端/服务重启接续 | 原子 JSON 状态 + JSONL 事件 + 分段文件；验收场景 3 重启控制端与节点、场景 5 离线重连；另用真实进程手工验证过 | 场景 3/5 |
+| 按发布和轮次查询每次传段结果，区分新落盘/接收端已有/明确失败/待确认 | 控制端交付台账 `src/control/DeliveryLedger.ts`：每轮 `round-<n>.json` 记录每次交付；状态 `new/duplicate/failed/pending`；`GET /api/releases/:id/rounds/:round` | 场景 6 |
+| 接收端落盘后回执丢失 → 结果待确认；控制端与节点重启后重连补记到原轮 | 接收端落盘即写本地回执 `receipts.jsonl`（含 deliveryId+round）；调度方未收到回执记 `pending`，心跳/重连上报 `POST /api/delivery-receipts` 由控制端补记原轮 | 场景 6（回执丢失 + 双端重启） |
+| 同一段后续交付、重复命中、损坏补传各自记录；旧轮结论不变 | 每条交付按 (接收节点,分段) 独立 attempt；仅 `pending` 可被回执改写，已确认 `new/duplicate/failed` 保持不变；`POST /api/releases/:id/redeliver` | 场景 6 |
+| 节点离线仍可查已确认结果；查询读取量只随目标轮记录量增长 | 台账已在控制端落盘；查询只读目标轮单个文件，`read.files/records` 反映实际读取量 | 场景 6（节点全离线查询 + 读取量断言） |
 | 本地故障夹具 + 启动说明 + 一条测试命令 | `scripts/fault-fixture.ts`、`scripts/start-demo.sh`、本 README、`npm test` | — |
 
 ### 等速两轮接力的确定性调度（测试实际输出）
@@ -75,12 +79,13 @@ src/
     persistence.ts         # 原子写 / JSONL / 目录遍历
     http.ts                # 零依赖 HTTP 客户端与服务端工具
   node/
-    NodeStore.ts           # 节点文件存储：state.json、segments/、packs/、quarantine/
-    NodeAgent.ts           # 节点 Agent：收包/组装/接力/决策状态机/启用/回退/校验 HTTP 入口
+    NodeStore.ts           # 节点文件存储：state.json、segments/、packs/、quarantine/、receipts.jsonl
+    NodeAgent.ts           # 节点 Agent：收包/组装/接力/落盘回执/决策状态机/启用/回退/校验 HTTP 入口
     main.ts                # 节点进程入口（--id/--port/--data-dir/--control-url）
   control/
     ControlStore.ts        # 控制端持久化：releases/、decisions/、registry.json、事件日志
-    ControlServer.ts      # 控制端 HTTP API、批次闸门、决策投递/回执、发布源分段
+    DeliveryLedger.ts      # 交付台账：按发布+轮次持久化每次传段结果（new/duplicate/failed/pending）+回执补记
+    ControlServer.ts      # 控制端 HTTP API、批次闸门、决策投递/回执、发布源分段、轮次结果查询
     main.ts                # 控制端进程入口（--port/--data-dir）
   source/SourceServer.ts   # 维护窗口规则源（可在线/断源/恢复，记录分段请求）
   relay/
@@ -156,17 +161,42 @@ node dist/src/node/main.js --id c1 --port 9101 --data-dir .data/nodes/c1 --contr
   releases/<releaseId>.json     # 发布聚合：清单、批次、各节点最近上报、最近接力视图
   decisions/<releaseId>.json    # 决策序列（seq、类型、目标、每节点投递确认状态）
   packages/<releaseId>.pack.bin # 提交时留存的整包（控制端可作发布源）
+  deliveries/<releaseId>/index.json      # 交付台账索引：每轮摘要计数 + 每(接收节点,分段)尝试计数
+  deliveries/<releaseId>/round-<n>.json  # 该轮全部交付记录（new/duplicate/failed/pending、attempt、来源、补记时间）
   control-events.jsonl          # 审计事件
 <dataDir>/nodes/<nodeId>/
   node.json  state.json         # 配置 + 全部发布状态（have/corrupt/phase/版本水位/决策 seq）
   packs/<version>.pack.json     # 不可变规则包快照（基线 + 目标版；回退的本地锚点）
   segments/<releaseId>/seg-<i>.bin + seg-<i>.meta.json
   quarantine/<releaseId>/...    # 哈希不符被隔离的损坏分段
+  receipts.jsonl                # 落盘回执（deliveryId/releaseId/round/outcome/sha256/persistedAt；重连补记原轮）
   events.jsonl
 ```
 
 所有状态写入采用“临时文件 + rename”原子替换；决策与事件追加 JSONL。
 测试集群默认使用系统临时目录 `mkdtemp`（输出中会打印路径），夹具使用 `.data/fixture/`，演示使用 `.data/demo/`。
+
+### 按发布 + 轮次查询传段结果（场景 6）
+
+```bash
+# 某一轮：新落盘 / 接收端已有 / 明确失败 / 待确认 计数 + 每条记录
+curl -s http://127.0.0.1:8787/api/releases/$RID/rounds/1 | jq .query.counts,.query.records
+
+# 该发布各轮摘要（只读 index.json）
+curl -s http://127.0.0.1:8787/api/releases/$RID/delivery-rounds | jq .rounds
+
+# 同一段的后续交付（重复命中/重放），单独成条记入指定轮
+curl -s -X POST http://127.0.0.1:8787/api/releases/$RID/redeliver \
+  -H 'content-type: application/json' \
+  -d '{"from":"c1","to":"c2","index":0,"round":2,"reason":"replay"}'
+```
+
+- 状态语义：`new` 新落盘、`duplicate` 接收端已有、`failed` 明确失败、`pending` 待确认。
+- 接收端**校验并落盘后立即写本地回执**；调度方未收到回执时该条为 `pending`。
+- 回执丢失时结果保持 `pending`，控制端与节点即使都重启，节点重连（心跳）时上报
+  `POST /api/delivery-receipts` 把真实结果**补记到原轮**（`outcomeSource=receiver-receipt`）。
+- 同一段的后续交付/重复命中/损坏补传各自按 attempt 成条；**已确认的旧轮结论保持不变**（仅 `pending` 可被回执改写）。
+- 台账在控制端落盘，节点离线仍可查询；单轮查询只读该轮一个文件，读取量随目标轮记录量增长。
 
 ## 故障注入方式（夹具已内置，也可手动复现）
 
@@ -175,6 +205,8 @@ node dist/src/node/main.js --id c1 --port 9101 --data-dir .data/nodes/c1 --contr
 - **节点离线**：停止节点进程；期间下发的决策在控制端为 `pending`；重启后节点心跳自动拉取并按序应用（离线补做回退）。
 - **控制端失联本地回退**：关闭控制端后直接 `POST http://<node>/agent/releases/<rid>/local-rollback`，节点凭本地基线快照切回。
 - **并发外传**：同时向同一节点的 `/agent/relay/send` 发两个请求，出站互斥保证串行（验收场景 1 末有断言）。
+- **回执丢失**：`RelayRunner.runRound(..., { simulateReceiptLoss: true })` 或 `redeliver` 传 `simulateReceiptLoss`，
+  接收端校验落盘并写本地回执后丢弃回程回执，该条保持 `pending`，重连后补记（验收场景 6）。
 
 ## 设计说明
 

@@ -7,7 +7,7 @@ import { SourceServer } from '../source/SourceServer';
 import { RelayRunner } from '../relay/RelayRunner';
 import { HttpClient } from '../shared/http';
 import { pickFreePort, sleep } from '../shared/util';
-import type { BatchSpec, RulePack, ValidateInput, ValidateResult, RoundReport } from '../shared/types';
+import type { BatchSpec, DeliveryRecord, DeliveryRoundQuery, ExecutedTransfer, RulePack, ValidateInput, ValidateResult, RoundReport } from '../shared/types';
 import type { DecisionRequest, SubmitReleaseDto } from '../shared/protocol';
 
 export interface HarnessNode {
@@ -222,8 +222,35 @@ export class ClusterHarness {
     return reports;
   }
 
-  /** 直接破坏某节点已落盘分段的一个字节（模拟磁盘损坏），需重启巡检才能发现 */
-  corruptSegmentFile(nodeId: string, rid: string, index: number): string {
+  /** 按发布 + 轮次查询交付结果（走控制端 HTTP，便于验证真实读取路径） */
+  async queryRound(rid: string, round: number): Promise<DeliveryRoundQuery> {
+    const resp = await this.http.get<{ ok: boolean; query?: DeliveryRoundQuery; error?: string }>(
+      `${this.control.baseUrl}/api/releases/${encodeURIComponent(rid)}/rounds/${round}`,
+    );
+    if (resp.status !== 200 || !resp.json?.query) throw new Error(`轮次查询失败: ${resp.status} ${resp.text.slice(0, 200)}`);
+    return resp.json.query;
+  }
+
+  /** 节点上报未同步回执（模拟重连后补记原轮） */
+  async syncReceipts(nodeId: string): Promise<{ accepted: number; backfilled: number }> {
+    return await this.node(nodeId).agent.syncReceipts();
+  }
+
+  /** 同一段的一次后续交付（重复命中 / 损坏补传重放），单独成条记录 */
+  async redeliver(
+    rid: string,
+    body: { from: string; to: string; index: number; round?: number; reason?: 'missing' | 'corrupt' | 'replay'; simulateReceiptLoss?: boolean },
+  ): Promise<{ round: number; record?: DeliveryRecord; executed: ExecutedTransfer }> {
+    const resp = await this.http.postJson<{ ok: boolean; round: number; record?: DeliveryRecord; executed: ExecutedTransfer; error?: string }>(
+      `${this.control.baseUrl}/api/releases/${encodeURIComponent(rid)}/redeliver`,
+      body,
+    );
+    if (resp.status !== 200 || !resp.json?.ok) throw new Error(`后续交付失败: ${resp.status} ${resp.text.slice(0, 200)}`);
+    const { ok: _ok, ...rest } = resp.json;
+    return rest;
+  }
+
+  /** 直接破坏某节点已落盘分段的一个字节（模拟磁盘损坏），需重启巡检才能发现 */  corruptSegmentFile(nodeId: string, rid: string, index: number): string {
     const path = join(this.node(nodeId).dataDir, 'segments', rid, `seg-${index}.bin`);
     if (!existsSync(path)) throw new Error(`分段文件不存在: ${path}`);
     const buf = readFileSync(path);
@@ -237,8 +264,7 @@ export class ClusterHarness {
     return join(this.node(nodeId).dataDir, 'segments', rid, `seg-${index}.bin`);
   }
 
-  async waitForRegistry(nodeIds: string[], timeoutMs = 5000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
+  async waitForRegistry(nodeIds: string[], timeoutMs = 5000): Promise<void> {    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const reg = this.control.store.registry;
       if (nodeIds.every((id) => reg.has(id))) return;

@@ -6,6 +6,7 @@ import { HttpClient, readRawBody, sendJson, sendError, listenServer, closeServer
 import { sha256, nowIso, sleep } from '../shared/util';
 import type {
   DecisionRecord,
+  DeliveryReceipt,
   ExecutedTransfer,
   Manifest,
   NodeReleaseState,
@@ -20,6 +21,24 @@ import type {
   RelaySendRequest,
   ValidateRequest,
 } from '../shared/protocol';
+
+export interface IngestOptions {
+  /** 控制端本轮分配的交付记录 id；写入回执，供回执丢失后补记原轮 */
+  deliveryId?: string;
+  round?: number;
+  /** 发送方节点 id（用于回执来源） */
+  from?: string;
+}
+
+export interface IngestResult {
+  duplicate: boolean;
+  outcome: 'new' | 'duplicate';
+  ready: boolean;
+  phase: NodeReleaseState['phase'];
+  have: number[];
+  deliveryId?: string;
+  persistedAt?: string;
+}
 
 /** 每节点一把状态变更锁：多个对端同时推不同分段时，state.json 不丢更新 */
 class Mutex {
@@ -51,6 +70,7 @@ export interface NodeAgentOptions {
 
 export interface RelaySendOutcome extends ExecutedTransfer {
   receiverStatus?: number;
+  receiverPersistedAt?: string;
 }
 
 export class NodeAgent {
@@ -59,6 +79,7 @@ export class NodeAgent {
   private client = new HttpClient(20_000);
   private stateMutex = new Mutex();
   private outboundMutex = new Mutex();
+  private receiptSyncMutex = new Mutex();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private registerTimer: NodeJS.Timeout | null = null;
   baseUrl = '';
@@ -246,15 +267,16 @@ export class NodeAgent {
 
   // ---------------------------------------------------------------- 分段接收
 
-  /** 接收同伴/源端推送的一段：校验哈希 → 原子落盘 → 齐包则组装快照 */
+  /** 接收同伴/源端推送的一段：校验哈希 → 原子落盘 → 齐包则组装快照 → 写落盘回执 */
   async ingestSegment(
     rid: string,
     index: number,
     bytes: Buffer,
     expectedSha?: string,
     from = 'peer',
-  ): Promise<{ duplicate: boolean; ready: boolean; phase: NodeReleaseState['phase']; have: number[] }> {
-    return await this.stateMutex.run(async () => {
+    opts: IngestOptions = {},
+  ): Promise<IngestResult> {
+    const result = await this.stateMutex.run(async () => {
       const state = this.store.state.releases[rid];
       if (!state) throw new Error(`节点 ${this.nodeId} 尚未收到发布 ${rid} 的清单`);
       const meta = state.manifest.segments.find((s) => s.index === index);
@@ -270,7 +292,7 @@ export class NodeAgent {
       if (existing && existing.sha256 === meta.sha256 && this.store.readSegmentBytes(rid, index)?.equals(bytes)) {
         if (!state.have.includes(index)) state.have = [...state.have, index].sort((a, b) => a - b);
         this.store.persist();
-        return { duplicate: true, ready: state.ready, phase: state.phase, have: [...state.have] };
+        return { duplicate: true, outcome: 'duplicate' as const, ready: state.ready, phase: state.phase, have: [...state.have] };
       }
       this.store.saveSegment(rid, index, bytes, meta, from);
       state.have = Array.from(new Set([...state.have, index])).sort((a, b) => a - b);
@@ -303,8 +325,29 @@ export class NodeAgent {
         have: [...state.have],
         ready,
       });
-      return { duplicate: false, ready, phase: state.phase, have: [...state.have] };
+      return { duplicate: false, outcome: 'new' as const, ready, phase: state.phase, have: [...state.have] };
     });
+    // 落盘回执：新落盘或接收端已有都记录（回执丢失后，控制端/节点重启仍能凭此补记原轮）
+    const persistedAt = nowIso();
+    if (opts.deliveryId) {
+      const receipt: DeliveryReceipt = {
+        deliveryId: opts.deliveryId,
+        releaseId: rid,
+        round: opts.round ?? 0,
+        from: opts.from ?? from,
+        to: this.nodeId,
+        index,
+        outcome: result.outcome,
+        sha256: sha256(bytes),
+        persistedAt,
+      };
+      // 与回执同步串行，避免“上报后重写文件”覆盖掉同时追加的新回执
+      await this.receiptSyncMutex.run(async () => {
+        this.store.appendReceipt(receipt);
+      });
+      this.store.event({ kind: 'delivery-receipt', releaseId: rid, deliveryId: opts.deliveryId, round: opts.round ?? 0, index, outcome: result.outcome, from: receipt.from });
+    }
+    return { ...result, deliveryId: opts.deliveryId, persistedAt };
   }
 
   /** 从源端拉取缺失（或指定）分段；只补缺失，已有且完好的段不重复下载 */
@@ -382,14 +425,49 @@ export class NodeAgent {
         // 等速场景：每段固定传输一轮耗时（所有段等大、等速）
         if (this.transferDelayMs > 0) await sleep(this.transferDelayMs);
         const url = `${req.toBaseUrl.replace(/\/$/, '')}/agent/segments/${encodeURIComponent(req.releaseId)}/${req.index}`;
-        const resp = await this.client.putRaw<{ ok: boolean; ready?: boolean; phase?: string; have?: number[]; error?: string }>(url, bytes, {
+        const headers: Record<string, string> = {
           'content-type': 'application/octet-stream',
           'x-release-id': req.releaseId,
           'x-segment-index': String(req.index),
           'x-segment-sha256': meta.sha256,
           'x-segment-size': String(meta.size),
-        });
-        const ok = resp.status >= 200 && resp.status < 300 && resp.json?.ok === true;
+          'x-sender-node': this.nodeId,
+        };
+        if (req.deliveryId) headers['x-delivery-id'] = req.deliveryId;
+        if (req.round !== undefined) headers['x-delivery-round'] = String(req.round);
+        if (req.simulateReceiptLoss) headers['x-simulate-receipt-loss'] = '1';
+        let resp: { status: number; json: IngestSegmentResponseShape | null; text: string };
+        try {
+          resp = await this.client.putRaw<IngestSegmentResponseShape>(url, bytes, headers);
+        } catch (err) {
+          // 接收端可能已落盘，但回执在途中丢失：结果保持待确认，等接收端回执补记
+          this.store.event({
+            kind: 'relay-send',
+            releaseId: req.releaseId,
+            index: req.index,
+            to: req.toBaseUrl,
+            deliveryId: req.deliveryId,
+            round: req.round,
+            outcome: 'pending',
+            error: (err as Error).message,
+          });
+          return {
+            from: this.nodeId,
+            to: req.toBaseUrl,
+            index: req.index,
+            reason: req.reason ?? 'missing',
+            ok: false,
+            outcome: 'pending',
+            receiptReceived: false,
+            deliveryId: req.deliveryId,
+            error: `回执未收到，结果待确认: ${(err as Error).message}`,
+          };
+        }
+        const receiver = resp.json;
+        const ok = resp.status >= 200 && resp.status < 300 && receiver?.ok === true;
+        const outcome: RelaySendOutcome['outcome'] = ok
+          ? receiver?.outcome === 'duplicate' ? 'duplicate' : 'new'
+          : 'failed';
         this.store.event({
           kind: 'relay-send',
           releaseId: req.releaseId,
@@ -397,18 +475,37 @@ export class NodeAgent {
           to: req.toBaseUrl,
           status: resp.status,
           ok,
+          deliveryId: req.deliveryId,
+          round: req.round,
+          outcome,
         });
-        if (!ok) throw new Error(`对端接收失败 HTTP ${resp.status}: ${resp.text.slice(0, 200)}`);
-        const receiver = resp.json as IngestSegmentResponseShape;
+        if (!ok) {
+          return {
+            from: this.nodeId,
+            to: req.toBaseUrl,
+            index: req.index,
+            reason: req.reason ?? 'missing',
+            ok: false,
+            outcome: 'failed',
+            receiptReceived: true,
+            deliveryId: req.deliveryId,
+            error: `对端接收失败 HTTP ${resp.status}: ${resp.text.slice(0, 200)}`,
+          };
+        }
         return {
           from: this.nodeId,
           to: req.toBaseUrl,
           index: req.index,
-          reason: 'missing',
+          reason: req.reason ?? 'missing',
           ok: true,
+          outcome,
+          duplicate: outcome === 'duplicate',
           sha256: meta.sha256,
-          ready: !!receiver.ready,
+          ready: !!receiver?.ready,
+          receiptReceived: true,
+          deliveryId: req.deliveryId,
           receiverStatus: resp.status,
+          receiverPersistedAt: receiver?.persistedAt,
         };
       } finally {
         this.outboundActive = false;
@@ -571,6 +668,7 @@ export class NodeAgent {
   async heartbeatOnce(): Promise<void> {
     try {
       await this.registerOnce();
+      await this.syncReceipts();
       const resp = await this.client.postJson(`${this.opts.controlUrl}/api/nodes/${encodeURIComponent(this.nodeId)}/heartbeat`, {
         baseUrl: this.baseUrl,
         snapshot: this.snapshot(),
@@ -583,9 +681,42 @@ export class NodeAgent {
     }
   }
 
+  /**
+   * 上报未同步的落盘回执。控制端据此把“待确认”结果补记到原轮。
+   * 回执先于心跳上报：即使节点或控制端随后重启，已落盘的结论仍能对上原始轮次。
+   */
+  async syncReceipts(): Promise<{ accepted: number; backfilled: number }> {
+    return await this.receiptSyncMutex.run(async () => {
+      const receipts = this.store.readReceipts();
+      const pending = receipts.filter((r) => !r.syncedAt);
+      if (pending.length === 0) return { accepted: 0, backfilled: 0 };
+      let accepted = 0;
+      let backfilled = 0;
+      const syncedIds = new Set<string>();
+      for (let i = 0; i < pending.length; i += 50) {
+        const chunk = pending.slice(i, i + 50);
+        const resp = await this.client.postJson<{ ok?: boolean; accepted?: string[]; backfilled?: string[] }>(
+          `${this.opts.controlUrl}/api/delivery-receipts`,
+          { nodeId: this.nodeId, receipts: chunk } satisfies import('../shared/protocol').ReceiptSyncRequest,
+        );
+        if (resp.status !== 200 || !resp.json?.ok) throw new Error(`回执上报失败 HTTP ${resp.status}`);
+        for (const id of resp.json.accepted ?? []) syncedIds.add(id);
+        accepted += (resp.json.accepted ?? []).length;
+        backfilled += (resp.json.backfilled ?? []).length;
+      }
+      // 标记已同步：重新读取回执文件（上报期间可能又有新回执追加），
+      // 只改写本次确实被控制端接收的条目，避免覆盖掉并发新增的回执
+      const syncedAt = nowIso();
+      const latest = this.store.readReceipts();
+      const updated = latest.map((r) => (syncedIds.has(r.deliveryId) && !r.syncedAt ? { ...r, syncedAt } : r));
+      this.store.rewriteReceipts(updated);
+      if (accepted > 0) this.log(`[${this.nodeId}] 已上报 ${accepted} 条落盘回执（补记待确认结果 ${backfilled} 条）`);
+      return { accepted, backfilled };
+    });
+  }
+
   /** 从控制端拉取 seq 大于本地水位的决策并按序应用、回执 */
-  async syncDecisions(): Promise<void> {
-    for (const rid of Object.keys(this.store.state.releases)) {
+  async syncDecisions(): Promise<void> {    for (const rid of Object.keys(this.store.state.releases)) {
       const state = this.store.state.releases[rid];
       try {
         const resp = await this.client.get<{ decisions: DecisionRecord[] }>(
@@ -663,12 +794,22 @@ export class NodeAgent {
       return;
     }
 
-    // 同伴推送分段（原始字节）
+    // 同伴推送分段（原始字节）：接收端落盘后写回执；可注入“回执丢失”故障
     if ((method === 'PUT' || method === 'POST') && (m = path.match(/^\/agent\/segments\/([^/]+)\/(\d+)$/))) {
       const rid = decodeURIComponent(m[1]);
       const index = Number(m[2]);
       const bytes = await readRawBody(req);
-      const result = await this.ingestSegment(rid, index, bytes, req.headers['x-segment-sha256'] as string | undefined, 'peer');
+      const result = await this.ingestSegment(rid, index, bytes, req.headers['x-segment-sha256'] as string | undefined, 'peer', {
+        deliveryId: req.headers['x-delivery-id'] as string | undefined,
+        round: headerNumber(req.headers['x-delivery-round']),
+        from: req.headers['x-sender-node'] as string | undefined,
+      });
+      if (req.headers['x-simulate-receipt-loss'] === '1') {
+        // 故障注入：字节已校验落盘、回执已写本地，但回执在回程丢失（不返回响应）
+        this.store.event({ kind: 'receipt-lost-injected', releaseId: rid, index, deliveryId: result.deliveryId });
+        req.socket.destroy();
+        return;
+      }
       sendJson(res, 200, { ok: true, releaseId: rid, index, sha256: sha256(bytes), ...result });
       return;
     }
@@ -701,7 +842,8 @@ export class NodeAgent {
     if (method === 'POST' && path === '/agent/relay/send') {
       const body = (await this.readJsonBody(req)) as RelaySendRequest;
       const outcome = await this.relaySend(body);
-      sendJson(res, 200, { ...outcome, ok: true });
+      // 不强制 ok：回执丢失时 outcome=pending、ok=false，调度方据此保持待确认
+      sendJson(res, 200, outcome);
       return;
     }
 
@@ -756,7 +898,13 @@ export class NodeAgent {
   }
 }
 
-type IngestSegmentResponseShape = { ready?: boolean; phase?: string; have?: number[] };
+type IngestSegmentResponseShape = { ok?: boolean; ready?: boolean; phase?: string; have?: number[]; outcome?: 'new' | 'duplicate'; persistedAt?: string };
+
+function headerNumber(value: string | string[] | undefined): number | undefined {
+  if (typeof value !== 'string' || value.length === 0) return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
 
 function structuredCloneSafe<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;

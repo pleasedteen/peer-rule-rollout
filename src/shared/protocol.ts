@@ -26,10 +26,15 @@ export interface IngestSegmentResponse {
   releaseId: string;
   index: number;
   duplicate?: boolean;
+  /** 本次落盘结果（new=新落盘，duplicate=接收端已有）；接收端会写本地回执 */
+  outcome?: 'new' | 'duplicate';
   sha256: string;
   ready: boolean;
   phase: NodeReleaseState['phase'];
   have: number[];
+  /** 本次接收对应的回执 id（发送端将其关联到原轮交付记录） */
+  deliveryId?: string;
+  persistedAt?: string;
 }
 
 export interface FetchSourceRequest {
@@ -42,6 +47,14 @@ export interface RelaySendRequest {
   toBaseUrl: string;
   releaseId: string;
   index: number;
+  /** 控制端本轮已分配待确认的交付记录 id（接收端写入回执，用于回执丢失后补记） */
+  deliveryId?: string;
+  /** 本轮轮次号（写入回执，重连后补记到原轮） */
+  round?: number;
+  /** 交付原因（missing/corrupt/replay），控制端台账按此分类 */
+  reason?: 'missing' | 'corrupt' | 'replay';
+  /** 故障注入：接收端已落盘后丢弃回执（模拟回执丢失，结果保持待确认） */
+  simulateReceiptLoss?: boolean;
 }
 
 export interface RelaySendResponse {
@@ -51,6 +64,9 @@ export interface RelaySendResponse {
   index: number;
   status: number;
   receiver?: IngestSegmentResponse;
+  /** 发送端对本次交付的即时判定 */
+  outcome?: 'new' | 'duplicate' | 'pending' | 'failed';
+  deliveryId?: string;
   error?: string;
 }
 
@@ -108,6 +124,18 @@ export interface DecisionRequest {
   targetNodeId?: string;
   batchId?: string;
   reason?: string;
+}
+
+/** 节点 -> 控制端：批量上报已落盘回执，控制端据此把待确认结果补记到原轮 */
+export interface ReceiptSyncRequest {
+  nodeId: string;
+  receipts: import('./types').DeliveryReceipt[];
+}
+
+export interface ReceiptSyncResponse {
+  ok: boolean;
+  accepted: string[];
+  backfilled: string[];
 }
 
 export interface ControlReleaseDetail {

@@ -480,6 +480,156 @@ async function main(): Promise<void> {
   });
 
   // ============================================================
+  // 场景 6：按发布 + 轮次查询每次传段结果（回执丢失 / 双端重启 / 后续补传）
+  // ============================================================
+  await section('场景 6 ｜ 传段结果台账：回执丢失待确认、双端重启补记原轮、后续交付与旧轮查询', async () => {
+    const { pack, segmentSize } = buildEqualTwoSegmentPack(256);
+    const harness = await ClusterHarness.create({ nodeIds: ['t1', 't2'], transferDelayMs: 0, heartbeatIntervalMs: 300, quiet: true });
+    const log = (line: string): void => console.log(`    ℹ ${line}`);
+    try {
+      const batches = [{ id: 'b1', order: 1, nodeIds: ['t1', 't2'] }];
+      const rid = (await harness.submit(pack, segmentSize, batches)).releaseId;
+      const source = await harness.startSource(pack, segmentSize, rid);
+      // t1 持两段（发送方），t2 为空（接收方）
+      await harness.assignToSourcePrefetch('t1', source, rid, [0, 1]);
+      source.setOnline(false);
+      check('t1 已持两段、t2 为空（回执丢失场景的起始布局）',
+        (await harness.nodeState('t1', rid)).have.length === 2 && (await harness.nodeState('t2', rid)).have.length === 0);
+
+      // —— 第 1 轮：t1→t2#0 回执丢失 ——
+      const r1 = await harness.runner.runRound(rid, 1, { simulateReceiptLoss: true });
+      const lost0 = r1.executed.find((e) => e.from === 't1' && e.to === 't2' && e.index === 0);
+      check('第 1 轮 t1→t2 段#0 已落盘，但调度方未收到回执（本轮结果保持待确认）',
+        !!lost0 && lost0.outcome === 'pending' && lost0.receiptReceived === false,
+        lost0 ? `${lost0.outcome} ${lost0.error}` : '未找到传输记录');
+      const round1Pending = await harness.queryRound(rid, 1);
+      check('第 1 轮查询：段#0 为待确认（pending=1）',
+        round1Pending.counts.pending === 1 && round1Pending.records[0]?.to === 't2' && round1Pending.records[0]?.index === 0,
+        JSON.stringify(round1Pending.counts));
+      const t2AfterRound1 = await harness.nodeState('t2', rid);
+      check('t2 实际已落盘段#0（接收端事实成立，只是回执没回来）',
+        t2AfterRound1.have.includes(0) && !t2AfterRound1.ready);
+
+      // —— 双端同时重启：控制端 + t2 都用原数据目录重启 ——
+      await harness.restartControl();
+      await harness.restartNode('t2');
+      await harness.waitForRegistry(['t1', 't2'], 5000);
+      // 重连后 t2 的心跳自动上报落盘回执 → 控制端把真实结果补记到原第 1 轮
+      await harness.waitFor(
+        () => Promise.resolve(harness.control.deliveryLedger.queryRound(rid, 1)?.counts.pending === 0),
+        5000,
+        '双端重启后回执补记原第 1 轮',
+      );
+      const round1Backfilled = await harness.queryRound(rid, 1);
+      const rec0 = round1Backfilled.records.find((r) => r.index === 0);
+      check('双端重启后第 1 轮记录仍在，并在重连后由待确认补记为“新落盘”',
+        round1Backfilled.total === 1 && round1Backfilled.counts.new === 1 && round1Backfilled.counts.pending === 0,
+        JSON.stringify(round1Backfilled.counts));
+      check('补记来源标记为接收端回执，并保留落盘/补记时间',
+        rec0?.status === 'new' && rec0?.outcomeSource === 'receiver-receipt' && !!rec0?.backfilledAt && !!rec0?.receiptAt,
+        JSON.stringify(rec0));
+      log(`回执丢失补记结果: 第 1 轮 ${JSON.stringify(round1Backfilled.counts)}，段#0 ${rec0?.status}/${rec0?.outcomeSource}`);
+
+      // —— 第 2 轮：段#1 首次交付（新落盘）+ 段#0 后续交付（重复命中） ——
+      const r2 = await harness.runner.runRound(rid, 2, { simulateReceiptLoss: false });
+      const fresh1 = r2.executed.find((e) => e.to === 't2' && e.index === 1);
+      check('第 2 轮段#1 首次交付记作“新落盘”', !!fresh1 && fresh1.outcome === 'new');
+      // 同一段再次交付：接收端已有一致分段 → 重复命中，单独成条
+      const replay = await harness.redeliver(rid, { from: 't1', to: 't2', index: 0, round: 2, reason: 'replay' });
+      check('第 2 轮对同一段后续交付（重复命中）记作“接收端已有”',
+        replay.executed.outcome === 'duplicate' && replay.record?.status === 'duplicate',
+        JSON.stringify({ outcome: replay.executed.outcome, status: replay.record?.status }));
+      const round2 = await harness.queryRound(rid, 2);
+      check('第 2 轮台账：1 条新落盘 + 1 条接收端已有，且各段 attempt 独立递增',
+        round2.counts.new === 1 && round2.counts.duplicate === 1 &&
+        round2.records.find((r) => r.index === 0)?.attempt === 2 &&
+        round2.records.find((r) => r.index === 1)?.attempt === 1,
+        JSON.stringify(round2.records.map((r) => ({ i: r.index, a: r.attempt, s: r.status }))));
+      check('t2 收齐两段后 ready（第 2 轮交付后具备启用条件）', (await harness.nodeState('t2', rid)).ready);
+
+      // —— 第 3 轮：t2 段#0 损坏补传（新交付单独成条，原因 corrupt） ——
+      harness.corruptSegmentFile('t2', rid, 0);
+      await harness.restartNode('t2');
+      const t2Corrupt = await harness.nodeState('t2', rid);
+      check('t2 重启巡检发现段#0 损坏', t2Corrupt.corrupt.includes(0));
+      const r3 = await harness.runner.runRound(rid, 3, { simulateReceiptLoss: true });
+      const repair0 = r3.executed.find((e) => e.to === 't2' && e.index === 0);
+      check('第 3 轮损坏补传段#0（reason=corrupt）已落盘、回执丢失保持待确认',
+        !!repair0 && repair0.reason === 'corrupt' && repair0.outcome === 'pending',
+        repair0 ? JSON.stringify({ reason: repair0.reason, outcome: repair0.outcome }) : '未补传');
+      const round3Pending = await harness.queryRound(rid, 3);
+      const rep3 = round3Pending.records.find((r) => r.index === 0);
+      check('第 3 轮台账：损坏补传单独成条（段#0 第 3 次交付，待确认）',
+        rep3?.reason === 'corrupt' && rep3?.attempt === 3 && rep3?.status === 'pending',
+        JSON.stringify(rep3));
+
+      // 控制端再次重启后，节点补记仍落到原第 3 轮，且不影响第 1/2 轮已确认结论
+      await harness.restartControl();
+      await harness.waitForRegistry(['t1', 't2'], 5000);
+      await harness.waitFor(
+        () => Promise.resolve(harness.control.deliveryLedger.queryRound(rid, 3)?.counts.pending === 0),
+        5000,
+        '控制端重启后回执补记原第 3 轮',
+      );
+      const round3After = await harness.queryRound(rid, 3);
+      const rep3After = round3After.records.find((r) => r.index === 0);
+      check('控制端再次重启后，损坏补传回执补记到原第 3 轮（新落盘）',
+        rep3After?.status === 'new' && rep3After?.outcomeSource === 'receiver-receipt' && round3After.counts.pending === 0,
+        JSON.stringify({ counts: round3After.counts, rec: rep3After }));
+      const round1Again = await harness.queryRound(rid, 1);
+      const round2Again = await harness.queryRound(rid, 2);
+      check('已确认的旧轮结论保持不变（第 1 轮新落盘、第 2 轮重复命中+新落盘）',
+        round1Again.counts.new === 1 && round1Again.counts.pending === 0 &&
+        round2Again.counts.duplicate === 1 && round2Again.counts.new === 1 && round2Again.counts.pending === 0,
+        JSON.stringify({ r1: round1Again.counts, r2: round2Again.counts }));
+      log(`后续补传补记结果: 第 3 轮 ${JSON.stringify(round3After.counts)}，段#0 ${rep3After?.status}`);
+      log(`旧轮复查: 第 1 轮 ${JSON.stringify(round1Again.counts)}；第 2 轮 ${JSON.stringify(round2Again.counts)}`);
+
+      // —— 节点全部离线时，控制端仍可查已确认旧轮 ——
+      await harness.stopNode('t1');
+      await harness.stopNode('t2');
+      const offlineQuery = await harness.queryRound(rid, 1);
+      check('t1/t2 均离线时，控制端仍能查到第 1 轮已确认结果',
+        offlineQuery.total === 1 && offlineQuery.counts.new === 1 && offlineQuery.counts.pending === 0,
+        JSON.stringify(offlineQuery.counts));
+
+      // —— 读取量只随目标轮记录量增长：查询第 n 轮只读该轮一个文件 ——
+      const read1 = offlineQuery.read;
+      const read2 = (await harness.queryRound(rid, 2)).read;
+      const read3 = (await harness.queryRound(rid, 3)).read;
+      check('每次轮次查询只读取目标轮单个文件（读取文件数恒为 1）',
+        read1.files.length === 1 && read2.files.length === 1 && read3.files.length === 1 &&
+        read1.files[0].endsWith('round-1.json') && read3.files[0].endsWith('round-3.json'),
+        JSON.stringify([read1.files[0].split('/').pop(), read2.files[0].split('/').pop(), read3.files[0].split('/').pop()]));
+      check('查询读取的记录量等于目标轮记录量（第 1 轮=1、第 2 轮=2、第 3 轮=1），不随历史轮数增长',
+        read1.records === 1 && read2.records === 2 && read3.records === 1,
+        `read.records=${read1.records}/${read2.records}/${read3.records}`);
+      log(`轮次查询读取量: 轮1 文件1个/记录${read1.records}条，轮2 文件1个/记录${read2.records}条，轮3 文件1个/记录${read3.records}条`);
+      log(`轮次查询结果: ${[read1, read2, read3].map((rd, i) => `轮${i + 1}={${JSON.stringify(([round1Again, round2Again, round3After][i]).counts)}}`).join(' ')}`);
+
+      // 轮次摘要总览（只读 index.json，每条为摘要）
+      const roundsResp = await harness.http.get<{ ok: boolean; rounds: { round: number; total: number; counts: Record<string, number> }[] }>(
+        `${harness.control.baseUrl}/api/releases/${rid}/delivery-rounds`,
+      );
+      check('控制端可按发布列出各轮摘要（轮1/轮2/轮3 各一条）',
+        roundsResp.status === 200 && (roundsResp.json?.rounds.length ?? 0) === 3,
+        roundsResp.text.slice(0, 160));
+
+      // —— 明确失败：发送端不在注册表（未注册/不可用）的一次后续交付 ——
+      const fail = await harness.redeliver(rid, { from: 'ghost-node', to: 't1', index: 1, round: 4, reason: 'replay' });
+      check('发送端不可用时交付被明确记为“failed”（与回执丢失的待确认区分）',
+        fail.executed.outcome === 'failed' && fail.record?.status === 'failed' && !!fail.record?.error,
+        JSON.stringify({ outcome: fail.executed.outcome, status: fail.record?.status, error: fail.record?.error?.slice(0, 80) }));
+      const round4 = await harness.queryRound(rid, 4);
+      check('明确失败单独记入其轮次（第 4 轮 failed=1）', round4.counts.failed === 1 && round4.total === 1,
+        JSON.stringify(round4.counts));
+      log(`明确失败结果: 第 4 轮 ${JSON.stringify(round4.counts)}`);
+    } finally {
+      await harness.closeAll();
+    }
+  });
+
+  // ============================================================
   // 汇总
   // ============================================================
   const totalMs = Date.now() - startedAt;

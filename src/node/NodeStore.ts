@@ -1,6 +1,6 @@
 import type { Manifest, RulePack, SegmentMeta } from '../shared/types';
 import { chunkBuffer, sha256, nowIso } from '../shared/util';
-import { writeJsonAtomic, readJson, ensureDir, writeFileAtomic, existsSync, readFileSync, renameSync, appendJsonl } from '../shared/persistence';
+import { writeJsonAtomic, readJson, ensureDir, writeFileAtomic, existsSync, readFileSync, renameSync, appendJsonl, readJsonl } from '../shared/persistence';
 import { join } from 'node:path';
 
 export interface BuiltPackage {
@@ -71,6 +71,7 @@ export function safeVersion(version: string): string {
 export const NODE_STATE_FILE = 'state.json';
 export const NODE_CONFIG_FILE = 'node.json';
 export const NODE_EVENTS_FILE = 'events.jsonl';
+export const NODE_RECEIPTS_FILE = 'receipts.jsonl';
 
 export interface NodePersistedState {
   nodeId: string;
@@ -92,6 +93,7 @@ export class NodeStore {
   readonly packsRoot: string;
   readonly quarantineRoot: string;
   readonly eventsPath: string;
+  readonly receiptsPath: string;
   config: NodeConfig;
   state: NodePersistedState;
 
@@ -101,6 +103,7 @@ export class NodeStore {
     this.packsRoot = join(dataDir, 'packs');
     this.quarantineRoot = join(dataDir, 'quarantine');
     this.eventsPath = join(dataDir, NODE_EVENTS_FILE);
+    this.receiptsPath = join(dataDir, NODE_RECEIPTS_FILE);
     ensureDir(this.segmentsRoot);
     ensureDir(this.packsRoot);
     ensureDir(this.quarantineRoot);
@@ -126,6 +129,24 @@ export class NodeStore {
 
   event(record: Record<string, unknown>): void {
     appendJsonl(this.eventsPath, { at: nowIso(), ...record });
+  }
+
+  /** 落盘回执：接收端成功落盘后立即写入；供重连后上报控制端补记原轮 */
+  appendReceipt(receipt: import('../shared/types').DeliveryReceipt): void {
+    appendJsonl(this.receiptsPath, receipt);
+  }
+
+  /** 读取全部落盘回执（JSONL，按追加顺序） */
+  readReceipts(): import('../shared/types').DeliveryReceipt[] {
+    return readJsonl<import('../shared/types').DeliveryReceipt>(this.receiptsPath);
+  }
+
+  /** 重写回执文件（已同步标记更新用，原子替换） */
+  rewriteReceipts(receipts: import('../shared/types').DeliveryReceipt[]): void {
+    writeFileAtomic(
+      this.receiptsPath,
+      receipts.map((r) => JSON.stringify(r)).join('\n') + (receipts.length > 0 ? '\n' : ''),
+    );
   }
 
   packPath(version: string): string {
