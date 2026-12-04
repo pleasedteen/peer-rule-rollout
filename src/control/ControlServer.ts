@@ -5,7 +5,7 @@ import { ControlStore } from './ControlStore';
 import { buildReleasePackage } from '../node/NodeStore';
 import { HttpClient, readRawBody, sendJson, sendError, listenServer, closeServer } from '../shared/http';
 import { writeFileAtomic } from '../shared/persistence';
-import { newId, nowIso } from '../shared/util';
+import { newId, nowIso, sha256 } from '../shared/util';
 import type {
   DecisionRecord,
   DecisionType,
@@ -13,6 +13,7 @@ import type {
   RegisteredNode,
   ReleaseRecord,
   RoundReport,
+  SeatHandover,
 } from '../shared/types';
 import type {
   AckDecisionRequest,
@@ -21,6 +22,8 @@ import type {
   EnableNodeRequest,
   HeartbeatRequest,
   RegisterNodeRequest,
+  SeatReplaceRequest,
+  SeatRetireRequest,
   SubmitReleaseDto,
 } from '../shared/protocol';
 
@@ -62,7 +65,7 @@ export class ControlServer {
         this.log(`[control] handler error: ${(err as Error).message}`);
         if (!res.headersSent) {
           const e = err as ApiError;
-          sendError(res, e.status ?? 500, e.message, e.extra);
+          sendError(res, e.status ?? 500, e.message, { code: e.code, ...(e.extra ?? {}) });
         } else {
           res.end();
         }
@@ -356,6 +359,341 @@ export class ControlServer {
     this.store.saveRelease(rec);
   }
 
+  // ------------------------------------------------------------- 席位交接（旧目标 → 备用节点）
+
+  private handoversOf(rec: ReleaseRecord): SeatHandover[] {
+    rec.handovers ??= [];
+    return rec.handovers;
+  }
+
+  findHandover(rid: string, handoverId?: string): SeatHandover | undefined {
+    const rec = this.store.releases.get(rid);
+    if (!rec) return undefined;
+    const list = this.handoversOf(rec);
+    if (handoverId) return list.find((h) => h.handoverId === handoverId);
+    return [...list].reverse().find((h) => h.status !== 'completed') ?? list[list.length - 1];
+  }
+
+  /**
+   * 运维在控制端发起席位替换：用“已注册的备用节点”替换本发布某批次中尚未启用的旧目标。
+   * 严格沿用原 releaseId / batch（同 id、同 order、同槽位）/ manifest，只换席位成员。
+   * 同 requestKey（或缺省派生键）的重试幂等：控制端重启后重试原申请不会产生第二个成员/交接单。
+   */
+  async replaceSeat(
+    rid: string,
+    dto: SeatReplaceRequest,
+  ): Promise<{ handover: SeatHandover; replayed: boolean; assignment?: AssignmentResult }> {
+    const rec = this.requireRelease(rid);
+    const oldNodeId = dto?.oldNodeId;
+    const standbyNodeId = dto?.standbyNodeId;
+    if (!oldNodeId || !standbyNodeId) throw new ApiError(400, 'bad-request', '席位替换需要 oldNodeId 与 standbyNodeId');
+    if (oldNodeId === standbyNodeId) throw new ApiError(400, 'bad-request', '备用节点不能与旧目标相同');
+    const requestKey =
+      dto.requestKey && dto.requestKey.trim()
+        ? dto.requestKey.trim()
+        : `hk-${sha256(`${rid}|${oldNodeId}|${standbyNodeId}`).slice(0, 16)}`;
+
+    const list = this.handoversOf(rec);
+    // 1) 幂等重试：同一申请键直接返回原交接单（重启/重试原申请的核心保证）
+    const byKey = list.find((h) => h.requestKey === requestKey);
+    if (byKey) {
+      this.store.event({ kind: 'seat-replace-replay', releaseId: rid, handoverId: byKey.handoverId, requestKey });
+      const assignment = await this.assignNode(rec, standbyNodeId).catch((err) => ({
+        nodeId: standbyNodeId,
+        ok: false,
+        error: (err as Error).message,
+      }));
+      await this.redispatchSeatDecision(byKey).catch(() => {});
+      return { handover: byKey, replayed: true, assignment };
+    }
+    // 同一旧席位已有交接单：只允许同一替补重试，否则拒绝（一个席位同一时间只有一个接替者）
+    const byOld = list.find((h) => h.oldNodeId === oldNodeId);
+    if (byOld) {
+      if (byOld.standbyNodeId === standbyNodeId) {
+        const assignment = await this.assignNode(rec, standbyNodeId).catch((err) => ({
+          nodeId: standbyNodeId,
+          ok: false,
+          error: (err as Error).message,
+        }));
+        return { handover: byOld, replayed: true, assignment };
+      }
+      throw new ApiError(
+        409,
+        'seat-already-replaced',
+        `旧节点 ${oldNodeId} 的席位已由 ${byOld.standbyNodeId} 接替（交接单 ${byOld.handoverId}），不能再替换为 ${standbyNodeId}`,
+        { handoverId: byOld.handoverId, currentStandby: byOld.standbyNodeId },
+      );
+    }
+
+    // 2) 旧目标必须仍在原批次席位上（首次申请）
+    const batch = rec.batches.find((b) => b.nodeIds.includes(oldNodeId));
+    if (!batch) {
+      throw new ApiError(404, 'seat-not-found', `节点 ${oldNodeId} 不属于发布 ${rid} 的任何批次席位`);
+    }
+    const seatIndex = batch.nodeIds.indexOf(oldNodeId);
+
+    // 3) 替补必须是控制端已注册节点，且尚未作为本发布任何批次的目标
+    const standbyReg = this.store.registry.get(standbyNodeId);
+    if (!standbyReg) {
+      throw new ApiError(404, 'standby-not-registered', `备用节点 ${standbyNodeId} 尚未在控制端注册，请先注册后再替换`);
+    }
+    if (rec.batches.some((b) => b.nodeIds.includes(standbyNodeId))) {
+      throw new ApiError(409, 'standby-already-target', `备用节点 ${standbyNodeId} 已经是本发布的批次目标，不能再作为替补`);
+    }
+
+    // 4) 只能替换“尚未启用”的目标：已实际生效目标版本的节点不允许替换
+    const oldLive = await this.fetchNodeState(oldNodeId, rid);
+    const oldState = oldLive ?? rec.reported[oldNodeId];
+    if (oldState && (oldState.phase === 'enabled' || oldState.effectiveVersion === rec.version)) {
+      throw new ApiError(
+        409,
+        'target-already-enabled',
+        `旧目标 ${oldNodeId} 已启用 ${rec.version}（phase=${oldState.phase}），只能替换尚未启用的目标`,
+        { phase: oldState.phase, effectiveVersion: oldState.effectiveVersion },
+      );
+    }
+
+    // 5) 计算旧机独有的完好分段（申请时刻集群实况：旧机持有且无其他节点持有完好副本）
+    const uniqueIndexes = await this.computeUniqueIndexes(rec, oldNodeId);
+
+    const handover: SeatHandover = {
+      handoverId: newId('ho'),
+      requestKey,
+      releaseId: rid,
+      batchId: batch.id,
+      batchOrder: batch.order,
+      seatId: `${rid}/${batch.id}#${seatIndex}`,
+      seatIndex,
+      oldNodeId,
+      standbyNodeId,
+      reason: dto.reason,
+      status: 'requested',
+      uniqueIndexes,
+      relayedIndexes: [],
+      verifiedIndexes: [],
+      oldDecommissioned: false,
+      requestedAt: nowIso(),
+      updatedAt: nowIso(),
+      events: [
+        {
+          at: nowIso(),
+          type: 'replace-requested',
+          detail: { oldNodeId, standbyNodeId, batchId: batch.id, seatIndex, uniqueIndexes, reason: dto.reason },
+        },
+      ],
+    };
+    list.push(handover);
+
+    // 6) 按原槽位置换席位成员：批次 id/order、发布、清单全部不变；席位上始终只有替补一个成员
+    batch.nodeIds[seatIndex] = standbyNodeId;
+    this.store.saveRelease(rec);
+    this.store.event({
+      kind: 'seat-replace-requested',
+      releaseId: rid,
+      handoverId: handover.handoverId,
+      batchId: batch.id,
+      seatId: handover.seatId,
+      oldNodeId,
+      standbyNodeId,
+      uniqueIndexes,
+    });
+    this.log(
+      `[control] 席位交接 ${handover.seatId}: ${oldNodeId} → 已注册备用 ${standbyNodeId}（沿用发布 ${rid} / 批次 ${batch.id} / 清单 ${rec.manifest.segmentCount} 段；旧机独有段 [${uniqueIndexes.join(',')}]）`,
+    );
+
+    // 7) 把同一份清单/批次指派给替补（节点侧幂等），并向旧机下发带单调 seq 的 seat-replace 决策
+    const assignment = await this.assignNode(rec, standbyNodeId).catch((err) => ({
+      nodeId: standbyNodeId,
+      ok: false,
+      error: (err as Error).message,
+    }));
+    await this.dispatchSeatReplacedDecision(rec, handover).catch((err) => {
+      this.log(`[control] 席位替换决策投递 ${oldNodeId} 失败（将由重连拉取补做）: ${(err as Error).message}`);
+    });
+    this.store.saveRelease(rec);
+    return { handover, replayed: false, assignment };
+  }
+
+  /** 申请时刻：旧机 have 中完好、且其他在途节点均无完好副本的分段下标 */
+  private async computeUniqueIndexes(rec: ReleaseRecord, oldNodeId: string): Promise<number[]> {
+    const batchNodeIds = rec.batches.flatMap((b) => b.nodeIds);
+    const ids = Array.from(new Set([oldNodeId, ...batchNodeIds]));
+    const states = await Promise.all(
+      ids.map(async (id) => {
+        const live = await this.fetchNodeState(id, rec.releaseId);
+        return { id, st: live ?? rec.reported[id] ?? null };
+      }),
+    );
+    const oldSt = states.find((s) => s.id === oldNodeId)?.st;
+    if (!oldSt) return [];
+    const corrupt = new Set(oldSt.corrupt);
+    const oldGood = new Set(oldSt.have.filter((i) => !corrupt.has(i)));
+    const otherHolders = new Map<number, number>();
+    for (const s of states) {
+      if (!s.st || s.id === oldNodeId) continue;
+      const c = new Set(s.st.corrupt);
+      for (const i of s.st.have) if (!c.has(i)) otherHolders.set(i, (otherHolders.get(i) ?? 0) + 1);
+    }
+    return rec.manifest.segments.map((m) => m.index).filter((i) => oldGood.has(i) && (otherHolders.get(i) ?? 0) === 0);
+  }
+
+  /** 构造并持久化（不推送）seat-replace 决策记录 */
+  private buildSeatDecision(rec: ReleaseRecord, h: SeatHandover): DecisionRecord {
+    const seq = this.store.nextSeq(rec.releaseId);
+    const record: DecisionRecord = {
+      seq,
+      releaseId: rec.releaseId,
+      type: 'seat-replace',
+      targetNodeId: h.oldNodeId,
+      batchId: h.batchId,
+      reason: h.reason ?? `席位交接：由备用节点 ${h.standbyNodeId} 接替`,
+      createdAt: nowIso(),
+      delivery: { [h.oldNodeId]: { status: 'pending' } },
+      seat: {
+        handoverId: h.handoverId,
+        seatId: h.seatId,
+        oldNodeId: h.oldNodeId,
+        standbyNodeId: h.standbyNodeId,
+        batchId: h.batchId,
+      },
+    };
+    this.store.appendDecision(record);
+    h.decisionSeq = seq;
+    return record;
+  }
+
+  private async dispatchSeatReplacedDecision(rec: ReleaseRecord, h: SeatHandover): Promise<void> {
+    const list = this.store.decisions.get(rec.releaseId) ?? [];
+    let decision = list.find((d) => d.type === 'seat-replace' && d.seat?.handoverId === h.handoverId);
+    if (!decision) decision = this.buildSeatDecision(rec, h);
+    await this.dispatchDecision(decision);
+  }
+
+  /** 重试路径：把原 seat-replace 决策再投一次（节点按 seq 幂等，不会重复切版） */
+  private async redispatchSeatDecision(h: SeatHandover): Promise<void> {
+    const list = this.store.decisions.get(h.releaseId) ?? [];
+    const decision = list.find((d) => d.type === 'seat-replace' && d.seat?.handoverId === h.handoverId);
+    if (decision) await this.dispatchDecision(decision);
+  }
+
+  /** 记录某段已由旧机接力到替补（脚本/调度器每段成功后可调用） */
+  markHandoverRelayed(rid: string, handoverId: string, index: number): SeatHandover {
+    const rec = this.requireRelease(rid);
+    const h = this.findHandover(rid, handoverId);
+    if (!h) throw new ApiError(404, 'handover-not-found', `交接单不存在: ${handoverId}`);
+    if (!h.relayedIndexes.includes(index)) h.relayedIndexes = [...h.relayedIndexes, index].sort((a, b) => a - b);
+    if (h.status === 'requested') h.status = 'relaying';
+    h.events.push({ at: nowIso(), type: 'segment-relayed', detail: { index } });
+    h.updatedAt = nowIso();
+    this.store.saveRelease(rec);
+    return h;
+  }
+
+  /**
+   * 交接验真闸门：控制端直接从替补磁盘回拉旧机独有分段字节，
+   * 按清单核对长度与 sha256（替补接收时已做一次验真落盘，这里是下线确认前的独立复核）。
+   * 全部独有段复核通过后交接单进入 verified。
+   */
+  async refreshHandoverVerification(rid: string, handoverId?: string): Promise<SeatHandover> {
+    const rec = this.requireRelease(rid);
+    const h = this.findHandover(rid, handoverId);
+    if (!h) throw new ApiError(404, 'handover-not-found', '没有可核验的席位交接单');
+    const reg = this.store.registry.get(h.standbyNodeId);
+    if (!reg) throw new ApiError(409, 'standby-not-registered', `替补 ${h.standbyNodeId} 未注册，无法验真`);
+
+    const verified: number[] = [];
+    for (const index of h.uniqueIndexes) {
+      const meta = rec.manifest.segments.find((s) => s.index === index);
+      if (!meta) continue;
+      try {
+        const got = await this.client.getBuffer(`${reg.baseUrl}/agent/segments/${encodeURIComponent(rid)}/${index}`);
+        if (got.status === 200 && got.bytes.length === meta.size && sha256(got.bytes) === meta.sha256) {
+          verified.push(index);
+        }
+      } catch {
+        // 替补暂时不可达/段尚未落盘：本轮不计入验真，下轮继续
+      }
+    }
+    const prev = new Set(h.verifiedIndexes);
+    h.verifiedIndexes = verified.sort((a, b) => a - b);
+    for (const i of h.verifiedIndexes) {
+      if (!prev.has(i)) h.events.push({ at: nowIso(), type: 'segment-verified', detail: { index: i } });
+    }
+    const allDone = h.uniqueIndexes.length === 0 || h.verifiedIndexes.length === h.uniqueIndexes.length;
+    if (allDone && h.status !== 'completed') {
+      if (h.status !== 'verified') {
+        h.status = 'verified';
+        h.verifiedAt = nowIso();
+        h.events.push({ at: nowIso(), type: 'handover-verified', detail: { uniqueIndexes: h.uniqueIndexes } });
+        this.store.event({ kind: 'seat-handover-verified', releaseId: rid, handoverId: h.handoverId, standby: h.standbyNodeId });
+        this.log(`[control] 席位交接 ${h.seatId}：旧机独有段 [${h.uniqueIndexes.join(',')}] 已在替补 ${h.standbyNodeId} 验真落盘`);
+      }
+    } else if (h.verifiedIndexes.length > 0 && h.status === 'requested') {
+      h.status = 'relaying';
+    }
+    h.updatedAt = nowIso();
+    this.store.saveRelease(rec);
+    return h;
+  }
+
+  /**
+   * 确认旧机可下线：必须先通过 refreshHandoverVerification 的全部独有段验真。
+   * 确认后交接完成；旧机此后（即使进程仍在或收到迟到启用指令）也不能再切版。
+   */
+  async confirmSeatRetire(rid: string, handoverId?: string): Promise<SeatHandover> {
+    const rec = this.requireRelease(rid);
+    const h = await this.refreshHandoverVerification(rid, handoverId);
+    const missing = h.uniqueIndexes.filter((i) => !h.verifiedIndexes.includes(i));
+    if (missing.length > 0) {
+      throw new ApiError(
+        409,
+        'handover-not-verified',
+        `旧机 ${h.oldNodeId} 的独有分段 [${missing.join(',')}] 尚未在替补 ${h.standbyNodeId} 验真落盘，不能确认旧机下线`,
+        { handoverId: h.handoverId, uniqueIndexes: h.uniqueIndexes, verifiedIndexes: h.verifiedIndexes, missing },
+      );
+    }
+    if (h.status === 'completed') return h; // 重复确认幂等
+    h.status = 'completed';
+    h.oldDecommissioned = true;
+    h.completedAt = nowIso();
+    h.updatedAt = nowIso();
+    h.events.push({ at: nowIso(), type: 'retire-confirmed', detail: { oldNodeId: h.oldNodeId, standbyNodeId: h.standbyNodeId } });
+    this.store.saveRelease(rec);
+    this.store.event({
+      kind: 'seat-retire-confirmed',
+      releaseId: rid,
+      handoverId: h.handoverId,
+      seatId: h.seatId,
+      oldNodeId: h.oldNodeId,
+      standbyNodeId: h.standbyNodeId,
+    });
+    this.log(`[control] 席位交接完成：旧机 ${h.oldNodeId} 已确认可下线，席位 ${h.seatId} 唯一成员为替补 ${h.standbyNodeId}`);
+    return h;
+  }
+
+  /** 节点是否因席位交接而被禁止切版（供启用闸门与路由复用） */
+  private seatEnableBlock(rec: ReleaseRecord, nodeId: string): ApiError | null {
+    const replaced = this.handoversOf(rec).find((h) => h.oldNodeId === nodeId);
+    if (replaced) {
+      return new ApiError(
+        409,
+        'seat-replaced',
+        `节点 ${nodeId} 已在席位交接中被备用节点 ${replaced.standbyNodeId} 替换${replaced.status === 'completed' ? '并确认下线' : '（交接进行中）'}，迟到的启用指令不能让旧机切版`,
+        { handoverId: replaced.handoverId, standbyNodeId: replaced.standbyNodeId, handoverStatus: replaced.status },
+      );
+    }
+    const locking = this.handoversOf(rec).find((h) => h.standbyNodeId === nodeId && h.status !== 'completed');
+    if (locking) {
+      return new ApiError(
+        409,
+        'seat-handover',
+        `席位 ${locking.seatId} 正在交接（状态 ${locking.status}），交接完成前该席位不能切版；其他节点不受影响`,
+        { handoverId: locking.handoverId, oldNodeId: locking.oldNodeId, handoverStatus: locking.status },
+      );
+    }
+    return null;
+  }
+
   // ------------------------------------------------------------- 逐台启用 + 批次闸门
 
   async fetchNodeState(nodeId: string, rid: string): Promise<NodeReleaseState | null> {
@@ -375,6 +713,12 @@ export class ControlServer {
   /** 运维逐台启用；前一批全部实际生效后才允许切换当前批任何节点 */
   async enableNode(rid: string, nodeId: string): Promise<{ nodeId: string; effectiveVersion: string; batchId: string; phase: string }> {
     const rec = this.requireRelease(rid);
+
+    // 席位交接硬约束：旧机（无论是否还在批次名册）的迟到启用一律拒绝；
+    // 交接未完成时替补所在席位锁定，不能切版。
+    const seatBlock = this.seatEnableBlock(rec, nodeId);
+    if (seatBlock) throw seatBlock;
+
     const batch = rec.batches.find((b) => b.nodeIds.includes(nodeId));
     if (!batch) throw new ApiError(404, 'node-not-in-release', `节点 ${nodeId} 不属于发布 ${rid}`);
 
@@ -473,6 +817,29 @@ export class ControlServer {
       const body = (await this.readJson(req)) as EnableNodeRequest;
       const result = await this.enableNode(rid, body.nodeId);
       sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+
+    if (method === 'POST' && (m = p.match(/^\/api\/releases\/([^/]+)\/seat-replace$/))) {
+      const rid = decodeURIComponent(m[1]);
+      const body = (await this.readJson(req)) as SeatReplaceRequest;
+      const result = await this.replaceSeat(rid, body);
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+
+    if (method === 'POST' && (m = p.match(/^\/api\/releases\/([^/]+)\/seat-retire$/))) {
+      const rid = decodeURIComponent(m[1]);
+      const body = (await this.readJson(req)) as SeatRetireRequest;
+      const handover = await this.confirmSeatRetire(rid, body?.handoverId);
+      sendJson(res, 200, { ok: true, handover });
+      return;
+    }
+
+    if (method === 'GET' && (m = p.match(/^\/api\/releases\/([^/]+)\/handovers$/))) {
+      const rid = decodeURIComponent(m[1]);
+      const rec = this.requireRelease(rid);
+      sendJson(res, 200, { ok: true, handovers: this.handoversOf(rec) });
       return;
     }
 

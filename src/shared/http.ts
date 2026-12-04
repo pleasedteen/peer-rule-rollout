@@ -80,6 +80,30 @@ export class HttpClient {
   async putRaw<T = unknown>(url: string, body: Buffer, headers: Record<string, string>): Promise<HttpResponse<T>> {
     return this.request<T>(url, { method: 'PUT', body, headers });
   }
+
+  /** 拉取原始字节（分段验真用）：不做 UTF-8/JSON 解码，返回状态码与完整 Buffer */
+  getBuffer(url: string, timeoutMs = 15_000): Promise<{ status: number; bytes: Buffer }> {
+    const u = new URL(url);
+    return new Promise<{ status: number; bytes: Buffer }>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: u.hostname,
+          port: u.port || (u.protocol === 'https:' ? 443 : 80),
+          path: `${u.pathname}${u.search}`,
+          method: 'GET',
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, bytes: Buffer.concat(chunks) }));
+        },
+      );
+      req.on('timeout', () => req.destroy(new Error(`HTTP 字节拉取超时: ${url}`)));
+      req.on('error', reject);
+      req.end();
+    });
+  }
 }
 
 /** 读取请求原始字节，带大小上限（规则分段很小，上限给足 64MB） */

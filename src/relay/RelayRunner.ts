@@ -1,7 +1,7 @@
 import { HttpClient } from '../shared/http';
 import { sleep, nowIso } from '../shared/util';
 import { planRound, type PlannerNodeState } from './planner';
-import type { ExecutedTransfer, NodeReleaseState, RoundReport } from '../shared/types';
+import type { ExecutedTransfer, NodeReleaseState, RoundReport, SeatHandover } from '../shared/types';
 import type { ControlServer } from '../control/ControlServer';
 
 export interface RunRoundOptions {
@@ -48,8 +48,31 @@ export class RelayRunner {
   }
 
   async runRound(rid: string, round: number, opts: RunRoundOptions = {}): Promise<RoundReport> {
-    const startedAt = Date.now();
     const statesMap = await this.collectStates(rid);
+    return await this.executeRound(rid, round, statesMap, opts);
+  }
+
+  /**
+   * 席位交接轮：在批次成员实况之外，把即将下线的旧机也纳入规划输入，
+   * 使旧机独有的完好分段仍可按“每发送者每轮至多一段”的单路约束接力到替补；
+   * 旧机只作为在途发送者，不参与任何启用闸门。
+   */
+  async runHandoverRound(rid: string, handover: SeatHandover, round: number, opts: RunRoundOptions = {}): Promise<RoundReport> {
+    const statesMap = await this.collectStates(rid);
+    if (!statesMap.has(handover.oldNodeId)) {
+      const oldSt = await this.control.fetchNodeState(handover.oldNodeId, rid);
+      if (oldSt) statesMap.set(handover.oldNodeId, oldSt);
+    }
+    return await this.executeRound(rid, round, statesMap, opts);
+  }
+
+  private async executeRound(
+    rid: string,
+    round: number,
+    statesMap: Map<string, NodeReleaseState>,
+    opts: RunRoundOptions,
+  ): Promise<RoundReport> {
+    const startedAt = Date.now();
     const detail = this.control.detail(rid);
     const batchOrderOf = new Map<string, number>();
     for (const b of detail.release.batches) for (const n of b.nodeIds) batchOrderOf.set(n, b.order);

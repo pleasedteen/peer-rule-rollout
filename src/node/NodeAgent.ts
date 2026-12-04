@@ -446,6 +446,20 @@ export class NodeAgent {
         this.log(`[${this.nodeId}] 确认恢复决定 #${rec.seq}：允许逐台启用`);
       } else if (rec.type === 'rollback') {
         restoredVersion = this.performRollback(state, 'decision', rec.seq);
+      } else if (rec.type === 'seat-replace') {
+        // 席位已由备用节点接替：持久化标记，本地启用入口永久拒绝迟到的切版指令；
+        // 收包/接力/校验照常，旧机仍可作为独有分段的外传源直到确认下线。
+        state.seatReplaced = true;
+        state.seatReplacedBy = rec.seat?.standbyNodeId;
+        state.handoverId = rec.seat?.handoverId;
+        this.store.event({
+          kind: 'seat-replaced',
+          seq: rec.seq,
+          handoverId: rec.seat?.handoverId,
+          standbyNodeId: rec.seat?.standbyNodeId,
+          reason: rec.reason,
+        });
+        this.log(`[${this.nodeId}] 确认席位交接决定 #${rec.seq}：本节点已被 ${rec.seat?.standbyNodeId ?? '备用节点'} 接替，此后启用指令一律拒绝（收包/接力不受影响）`);
       }
       state.lastDecisionSeq = rec.seq;
       state.updatedAt = nowIso();
@@ -496,11 +510,18 @@ export class NodeAgent {
 
   // ---------------------------------------------------------------- 逐台启用切换
 
-  /** 节点侧切换：条件=整包收齐校验通过且未处于已确认暂停 */
+  /** 节点侧切换：条件=整包收齐校验通过且未处于已确认暂停、席位未被接替 */
   async enableRelease(rid: string): Promise<{ effectiveVersion: string; phase: NodeReleaseState['phase'] }> {
     return await this.stateMutex.run(async () => {
       const state = this.store.state.releases[rid];
       if (!state) throw new Error(`未知发布 ${rid}`);
+      if (state.seatReplaced) {
+        // 旧机本地锚点拦截：即使控制端失联或启用指令迟到/直连本节点，也不能切版
+        throw Object.assign(
+          new Error(`本节点在席位交接中已被备用节点 ${state.seatReplacedBy ?? ''} 接替（${state.handoverId ?? 'handover'}），拒绝切换版本`),
+          { code: 'seat-replaced' },
+        );
+      }
       if (state.phase === 'rolled-back') {
         // 回退后如需再次启用，必须有新的恢复/启用流程；这里允许运维重新发起启用（幂等场景除外）
       }
@@ -635,7 +656,16 @@ export class NodeAgent {
         releases: Object.fromEntries(
           Object.entries(this.store.state.releases).map(([rid, s]) => [
             rid,
-            { phase: s.phase, have: s.have.length, total: s.manifest.segmentCount, ready: s.ready, effectiveVersion: s.effectiveVersion, paused: s.paused },
+            {
+              phase: s.phase,
+              have: s.have.length,
+              total: s.manifest.segmentCount,
+              ready: s.ready,
+              effectiveVersion: s.effectiveVersion,
+              paused: s.paused,
+              seatReplaced: s.seatReplaced ?? false,
+              seatReplacedBy: s.seatReplacedBy ?? null,
+            },
           ]),
         ),
       });
@@ -719,7 +749,8 @@ export class NodeAgent {
         sendJson(res, 200, { ok: true, releaseId: rid, ...result });
       } catch (err) {
         const e = err as Error & { code?: string };
-        sendError(res, e.code === 'not-ready' ? 409 : e.code === 'paused' ? 409 : 500, e.message, { code: e.code });
+        const status = e.code === 'not-ready' || e.code === 'paused' || e.code === 'seat-replaced' ? 409 : 500;
+        sendError(res, status, e.message, { code: e.code });
       }
       return;
     }

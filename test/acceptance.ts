@@ -10,6 +10,10 @@
  *  4. 暂停确认后可继续收包但不能切换；恢复确认后才能切换。
  *  5. 回退以节点确认收到决定为界；回退后恢复发布前规则；离线节点重连补做回退；
  *     控制端失联时节点仍可凭本地快照切回。
+ *  6. 发布中途席位交接：已注册备用节点替换尚未启用的旧目标（同发布/批次/清单）；
+ *     旧机独有段在单路外传下接力到替补并验真落盘后才确认下线；交接中席位冻结；
+ *     重启控制端/旧机并重试原申请后同席仅一个成员（幂等）；旧机迟到启用在控制端与
+ *     节点本地均被拒；旧机下线后同发布继续补齐、逐台启用，后批闸门等替补实际生效。
  *
  * 运行：npm test（先 tsc 构建，再 node dist/test/acceptance.js）。
  */
@@ -17,6 +21,8 @@ import { ClusterHarness } from '../src/harness/ClusterHarness';
 import { ApiError } from '../src/control/ControlServer';
 import { walkFiles } from '../src/shared/persistence';
 import { buildReleasePackage } from '../src/node/NodeStore';
+import { sha256 } from '../src/shared/util';
+import { readFileSync } from 'node:fs';
 import {
   BASELINE_PACK,
   HEALTHY_INPUT,
@@ -25,7 +31,7 @@ import {
   buildEqualTwoSegmentPack,
   buildFourSegmentPack,
 } from '../src/domain/rules';
-import type { RoundReport, ValidateResult } from '../src/shared/types';
+import type { RoundReport, SeatHandover, ValidateResult } from '../src/shared/types';
 
 const startedAt = Date.now();
 let passed = 0;
@@ -474,6 +480,185 @@ async function main(): Promise<void> {
       await harness.waitFor(() => Promise.resolve(harness.control.detail(rid).release.reported.r4?.phase === 'rolled-back'), 6000, '控制端恢复后 r4 状态对账');
       check('控制端重启恢复后，r4 的 rolled-back 状态已上报对账',
         harness.control.detail(rid).release.reported.r4?.phase === 'rolled-back');
+    } finally {
+      await harness.closeAll();
+    }
+  });
+
+  // ============================================================
+  // 场景 6：发布中途席位交接（旧机 → 已注册备用节点）
+  // ============================================================
+  await section('场景 6 ｜ 席位交接：替补替换未启用目标、独有段单路接力验真、重启重试同席唯一成员、旧机迟到启用被拒、后批等替补生效', async () => {
+    const { pack, segmentSize } = buildFourSegmentPack(128);
+    const harness = await ClusterHarness.create({
+      nodeIds: ['c1', 'd1', 'c2', 'l1', 'l2', 'sp1'],
+      transferDelayMs: 6,
+      heartbeatIntervalMs: 300,
+      quiet: true,
+    });
+    try {
+      const rid = (await harness.submit(pack, segmentSize, [
+        { id: 'b-current', order: 1, nodeIds: ['c1', 'd1', 'c2'], label: '当前批（席位 d1）' },
+        { id: 'b-later', order: 2, nodeIds: ['l1', 'l2'], label: '后批' },
+      ])).releaseId;
+      const ctl = harness.control.baseUrl;
+
+      // 播种：d1 独有 #0/#2，c1 持 #1，c2 持 #3；随后断源
+      const source = await harness.startSource(pack, segmentSize, rid);
+      await harness.assignToSourcePrefetch('d1', source, rid, [0, 2]);
+      await harness.assignToSourcePrefetch('c1', source, rid, [1]);
+      await harness.assignToSourcePrefetch('c2', source, rid, [3]);
+      source.setOnline(false);
+
+      // 未注册的“备用节点”不允许替换
+      const badReg = await harness.http.postJson<{ code?: string }>(`${ctl}/api/releases/${rid}/seat-replace`, {
+        oldNodeId: 'd1',
+        standbyNodeId: 'ghost-spare',
+      });
+      check('用未注册节点替换 → 404 standby-not-registered', badReg.status === 404 && badReg.json?.code === 'standby-not-registered', `${badReg.status} ${badReg.text.slice(0, 100)}`);
+
+      // 原申请：控制端用已注册 sp1 替换尚未启用的 d1，沿用发布/批次/清单
+      const replaceBody = { oldNodeId: 'd1', standbyNodeId: 'sp1', requestKey: 'acc-seat-handover-1', reason: '验收：旧机下线' };
+      const rep = await harness.http.postJson<{ ok: boolean; handover: SeatHandover; replayed: boolean }>(
+        `${ctl}/api/releases/${rid}/seat-replace`,
+        replaceBody,
+      );
+      check('席位替换 HTTP 200 且返回交接单', rep.status === 200 && rep.json?.ok === true && !!rep.json.handover, `${rep.status} ${rep.text.slice(0, 160)}`);
+      const h = rep.json!.handover;
+      check('交接单锁定旧机独有段 [0,2] 与原槽位 b-current#1',
+        h.status === 'requested' && h.uniqueIndexes.join(',') === '0,2' && h.seatId.endsWith('b-current#1'), JSON.stringify({ s: h.status, u: h.uniqueIndexes, seat: h.seatId }));
+      const bc1 = harness.control.detail(rid).release.batches.find((b) => b.id === 'b-current')!;
+      check('沿用原 release/批次 id/order/清单，席位按原槽位移交为 [c1,sp1,c2]',
+        bc1.order === 1 && bc1.nodeIds.join(',') === 'c1,sp1,c2' && harness.control.detail(rid).release.manifest.segmentCount === 4,
+        bc1.nodeIds.join(','));
+      check('替补 sp1 收到同一清单与批次指派', (await harness.nodeState('sp1', rid)).batchId === 'b-current');
+      const seatDecision = harness.control.detail(rid).decisions.find((d) => d.type === 'seat-replace');
+      check('旧机 d1 收到 seat-replace 单调决策并确认，本地写入替换标记',
+        !!seatDecision && seatDecision.delivery.d1?.status === 'confirmed' &&
+        (await harness.nodeState('d1', rid)).seatReplaced === true &&
+        (await harness.nodeState('d1', rid)).seatReplacedBy === 'sp1');
+
+      // 交接冻结：席位不能切版（替补与旧机都被拦）
+      await expectApiCode(harness.enableNode(rid, 'sp1'), 'seat-handover', '交接完成前替补启用被拒 seat-handover');
+      await expectApiCode(harness.enableNode(rid, 'd1'), 'seat-replaced', '交接期间旧机经控制端启用被拒 seat-replaced');
+      const directOld = await harness.http.postJson<{ code?: string }>(`${harness.baseUrlOf('d1')}/agent/releases/${rid}/enable`, {});
+      check('旧机直连启用被本地持久化标记拦截（409 seat-replaced）', directOld.status === 409 && directOld.json?.code === 'seat-replaced', `${directOld.status}`);
+      const earlyRetire = await harness.http.postJson<{ code?: string }>(`${ctl}/api/releases/${rid}/seat-retire`, { handoverId: h.handoverId });
+      check('独有段未验真落盘前确认下线 → 409 handover-not-verified',
+        earlyRetire.status === 409 && earlyRetire.json?.code === 'handover-not-verified', `${earlyRetire.status} ${earlyRetire.text.slice(0, 120)}`);
+
+      // 旧机独有段在单路外传（节点出站互斥 + 逐段调用）下接力到替补
+      for (const index of [0, 2]) {
+        const send = await harness.http.postJson<{ ok: boolean }>(`${harness.baseUrlOf('d1')}/agent/relay/send`, {
+          toBaseUrl: harness.baseUrlOf('sp1'),
+          releaseId: rid,
+          index,
+        });
+        check(`旧机独有段 #${index} 经 P2P 单路接力到替补并验真落盘`, send.status === 200 && send.json?.ok === true, send.text.slice(0, 140));
+        harness.control.markHandoverRelayed(rid, h.handoverId, index);
+      }
+      const verified = await harness.control.refreshHandoverVerification(rid, h.handoverId);
+      check('控制端回拉替补磁盘字节复核 [0,2] 哈希通过，交接进入 verified',
+        verified.status === 'verified' && verified.verifiedIndexes.join(',') === '0,2', JSON.stringify({ s: verified.status, v: verified.verifiedIndexes }));
+      const manifest = harness.control.detail(rid).release.manifest;
+      check('替补磁盘上独有段文件长度/sha256 与清单完全一致',
+        [0, 2].every((i) => {
+          const p = harness.segmentFilePath('sp1', rid, i);
+          const bytes = readFileSync(p);
+          const meta = manifest.segments.find((m) => m.index === i)!;
+          return bytes.length === meta.size && sha256(bytes) === meta.sha256;
+        }));
+
+      // 交接中途重启控制端与旧机，然后重试“原申请”
+      await harness.restartControl();
+      await harness.restartNode('d1');
+      await harness.waitForRegistry(['c1', 'd1', 'c2', 'l1', 'l2', 'sp1'], 6000);
+      const retry = await harness.http.postJson<{ ok: boolean; handover: SeatHandover; replayed: boolean }>(
+        `${ctl}/api/releases/${rid}/seat-replace`,
+        replaceBody,
+      );
+      check('重启后重试同一原申请：replayed=true 且返回同一交接单/幂等键',
+        retry.status === 200 && retry.json?.replayed === true && retry.json.handover.handoverId === h.handoverId &&
+        retry.json.handover.requestKey === replaceBody.requestKey,
+        `${retry.status} ${retry.text.slice(0, 140)}`);
+      const afterRetry = harness.control.detail(rid);
+      const bc2 = afterRetry.release.batches.find((b) => b.id === 'b-current')!;
+      check('★ 重启+重试后同一席位只留下一个成员（sp1×1，d1 移出，交接单 1 份）',
+        (afterRetry.release.handovers ?? []).length === 1 &&
+        bc2.nodeIds.join(',') === 'c1,sp1,c2' &&
+        bc2.nodeIds.filter((x) => x === 'sp1').length === 1 &&
+        !bc2.nodeIds.includes('d1'),
+        `handovers=${(afterRetry.release.handovers ?? []).length} roster=[${bc2.nodeIds.join(',')}]`);
+      check('旧机重启后 seatReplaced 标记与独有段库存持久保留，直连启用仍被拒',
+        (await harness.nodeState('d1', rid)).seatReplaced === true &&
+        (await harness.nodeState('d1', rid)).have.join(',') === '0,2');
+      const directAfterRestart = await harness.http.postJson<{ code?: string }>(`${harness.baseUrlOf('d1')}/agent/releases/${rid}/enable`, {});
+      check('旧机重启后迟到启用直连仍返回 409 seat-replaced', directAfterRestart.status === 409 && directAfterRestart.json?.code === 'seat-replaced');
+
+      // 验真完成 → 确认旧机可下线；完成后迟到启用依旧被拒
+      const retire = await harness.http.postJson<{ handover: SeatHandover }>(`${ctl}/api/releases/${rid}/seat-retire`, { handoverId: h.handoverId });
+      const retireH = retire.json?.handover;
+      check('seat-retire 确认旧机可下线，交接 completed',
+        retire.status === 200 && retireH?.status === 'completed' && retireH.oldDecommissioned === true,
+        `${retire.status} ${retire.text.slice(0, 120)}`);
+      await expectApiCode(harness.enableNode(rid, 'd1'), 'seat-replaced', '交接完成后控制端仍拒绝旧机迟到启用');
+      const directLate = await harness.http.postJson<{ code?: string }>(`${harness.baseUrlOf('d1')}/agent/releases/${rid}/enable`, {});
+      check('交接完成后旧机直连迟到启用仍被本地拒绝', directLate.status === 409 && directLate.json?.code === 'seat-replaced');
+      const d1Validate = await harness.validateNode('d1', SAME_INPUT_BEFORE_AFTER);
+      check('旧机全程未切版：同一输入始终 allow 基线规则', d1Validate.decision === 'allow' && d1Validate.version === BASELINE_PACK.version);
+
+      // 旧机真正下线
+      await harness.stopNode('d1');
+      await expectApiCode(harness.enableNode(rid, 'd1'), 'seat-replaced', '旧机离线后其启用仍被席位闸门拒绝');
+
+      // 同一发布继续补齐当前批（不新建 release）
+      const curResult = await harness.runner.runUntilReady(rid, { maxRounds: 10, roundGapMs: 2, targetNodeIds: ['c1', 'sp1', 'c2'] });
+      const curStates = await Promise.all(['c1', 'sp1', 'c2'].map((id) => harness.nodeState(id, rid)));
+      check('★ 旧机下线后同一发布继续补齐，c1/sp1/c2 全部 ready（4/4 + 整包校验）',
+        curStates.every((s) => s.ready && s.have.length === 4),
+        curStates.map((s) => `${s.nodeId}:ready=${s.ready}[${s.have}]`).join('; '));
+      check('补齐在少量轮次内收敛（≤6 轮）', curResult.rounds <= 6, `rounds=${curResult.rounds}`);
+
+      // 逐台启用 c1/c2；替补未生效前，后批闸门必须拦截并点名 sp1
+      await harness.enableNode(rid, 'c1');
+      await harness.enableNode(rid, 'c2');
+      let gateCode = '';
+      let gatePrev: unknown = null;
+      try {
+        await harness.enableNode(rid, 'l1');
+        check('替补未实际生效时后批 l1 启用应被 batch-gate 拦截', false, '调用成功');
+      } catch (err) {
+        const e = err as ApiError;
+        gateCode = e.code;
+        gatePrev = e.extra?.previousNode;
+        check('替补未实际生效时后批 l1 启用被 batch-gate 拦截', gateCode === 'batch-gate', `code=${gateCode}`);
+        check('批次闸门点名等待中的替补 sp1', gatePrev === 'sp1', `previousNode=${String(gatePrev)}`);
+      }
+
+      const enSp = await harness.enableNode(rid, 'sp1');
+      check('★ 替补 sp1 逐台启用成功并实际运行目标版本', enSp.effectiveVersion === pack.version && enSp.phase === 'enabled', JSON.stringify(enSp));
+      const vSp = await harness.validateNode('sp1', SAME_INPUT_BEFORE_AFTER);
+      check('替补切版后同一输入由 allow 变 deny（min-firmware-2）',
+        vSp.decision === 'deny' && vSp.version === pack.version && vSp.violations.some((v) => v.ruleId === 'min-firmware-2'));
+      const vSpHealthy = await harness.validateNode('sp1', HEALTHY_INPUT);
+      check('替补新版健康输入仍 allow', vSpHealthy.decision === 'allow' && vSpHealthy.version === pack.version);
+
+      // 后批补齐、逐台启用（闸门此刻应放行）
+      await harness.runner.runUntilReady(rid, { maxRounds: 8, roundGapMs: 2, targetNodeIds: ['l1', 'l2'] });
+      await harness.enableNode(rid, 'l1');
+      await harness.enableNode(rid, 'l2');
+      const finalStates = await Promise.all(['c1', 'sp1', 'c2', 'l1', 'l2'].map((id) => harness.nodeState(id, rid)));
+      check('终态 5 个在册成员（含替补 sp1）全部 enabled 且实际运行目标版本',
+        finalStates.every((s) => s.phase === 'enabled' && s.effectiveVersion === pack.version),
+        finalStates.map((s) => `${s.nodeId}:${s.phase}/${s.effectiveVersion}`).join('; '));
+      check('始终是同一次发布（控制端仅 1 个 release）且交接单持久为 completed',
+        harness.control.store.releases.size === 1 &&
+        harness.control.detail(rid).release.handovers?.[0]?.status === 'completed');
+      const files = walkFiles(harness.root);
+      check('替补 sp1 分段与目标包快照落盘、旧机 d1 数据目录保留（可审计）',
+        files.some((f) => f.includes('sp1') && f.includes('segments') && f.endsWith('seg-3.bin')) &&
+        files.some((f) => f.includes('sp1') && f.includes('packs') && f.includes(pack.version)) &&
+        files.some((f) => f.includes(`nodes/d1/state.json`)));
     } finally {
       await harness.closeAll();
     }

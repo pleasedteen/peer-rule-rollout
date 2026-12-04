@@ -8,6 +8,8 @@
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node dist/test/acceptance.js",
     "fixture": "npm run build && node dist/scripts/fault-fixture.js",
+    "handover": "npm run build && node dist/scripts/handover-drill.js",
+    "handover:sh": "bash scripts/handover-drill.sh",
     "submit:example": "npm run build && node dist/scripts/submit-example.js",
     "precontrol": "npm run build",
     "control": "node dist/src/control/main.js",

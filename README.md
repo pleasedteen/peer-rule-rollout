@@ -12,8 +12,8 @@ npm install        # 仅安装 typescript / @types/node 两个开发依赖（已
 npm test           # = tsc 构建 + node dist/test/acceptance.js
 ```
 
-`npm test` 会在本机用真实 loopback HTTP 服务拉起 5+ 个节点与控制端，跑完 5 组场景、80+ 项断言，
-正常约 **2~4 秒**给出中文可读结果，结尾打印 `RESULT: PASS —— 全部验收项通过`。
+`npm test` 会在本机用真实 loopback HTTP 服务拉起 5+ 个节点与控制端，跑完 6 组场景、120+ 项断言，
+正常约 **1~2 秒**给出中文可读结果，结尾打印 `RESULT: PASS —— 全部验收项通过`。
 测试进程自身耗时也会打印，并以 80 秒为预算红线。
 
 故障夹具（带时间线和每轮传输表的演练脚本，23 项检查）：
@@ -21,6 +21,20 @@ npm test           # = tsc 构建 + node dist/test/acceptance.js
 ```bash
 npm run fixture    # 重建 .data/fixture 并演练：等速接力 / 缺段等待与源恢复 / 暂停回退离线补做
 ```
+
+**席位交接演练**（题目新增：发布中途旧机下线、已注册备用节点顶替未启用目标）：
+
+```bash
+npm run handover   # = tsc 构建 + node dist/scripts/handover-drill.js
+# 等价的一条 shell 命令：bash scripts/handover-drill.sh
+```
+
+该命令在本机用真实 loopback HTTP 拉起控制端 + 6 个节点（含纯备用 `sp1` 与待下线旧机 `d1`），
+约 **1~2 秒**跑完 8 个阶段、60 项可读检查并打印 `RESULT: PASS`，自带 80 秒预算红线。
+演练覆盖：断源时旧机独有段 `#0/#2` 在节点出站互斥（单路外传）下逐段接力到替补、
+替补哈希验真并原子落盘后控制端回拉字节复核、**交接中途重启控制端与旧机并重试同一原申请后
+同一席位只有 `sp1` 一个成员（幂等）**、交接期间席位冻结、交接完成后旧机迟到启用在控制端与
+旧机本地双被拒、旧机下线后同一发布继续补齐并逐台启用、后批闸门必须等替补 `sp1` 实际生效才放行。
 
 手动启动真实多进程集群（启动说明见下）：
 
@@ -48,7 +62,14 @@ bash scripts/stop-demo.sh
 | 回退确认后恢复并保持发布前规则；失联也能本地切回，无需重写整包 | 节点启动即写基线不可变快照 `packs/<version>.pack.json`；回退只切换 active 指针；`POST /agent/releases/:id/local-rollback` 不依赖控制端 | 场景 5 |
 | 离线节点重连补做回退 | 决策日志持久化；节点心跳拉取 `decisions/pending?since=<seq>` 按序应用并 ack | 场景 5（真实停进程+重启） |
 | SQLite 或本地文件持久化；控制端/服务重启接续 | 原子 JSON 状态 + JSONL 事件 + 分段文件；验收场景 3 重启控制端与节点、场景 5 离线重连；另用真实进程手工验证过 | 场景 3/5 |
-| 本地故障夹具 + 启动说明 + 一条测试命令 | `scripts/fault-fixture.ts`、`scripts/start-demo.sh`、本 README、`npm test` | — |
+| **发布中途用已注册备用节点替换尚未启用的目标，沿用原发布/批次/清单** | `POST /api/releases/:id/seat-replace {oldNodeId,standbyNodeId,requestKey?}`：按原槽位把 `batch.nodeIds` 中的旧机原位换成替补，`releaseId/batch.id/batch.order/manifest` 全部不变；替补必须已在 `registry.json` 注册且未作为本发布目标；旧机已 `enabled` 则 409 `target-already-enabled` | 场景 6、`npm run handover` 阶段 1 |
+| **断源时旧机独有完好段在单路外传限制下接力到替补；替补验真落盘后才能确认旧机可下线** | 交接单 `SeatHandover` 记录 `uniqueIndexes`（申请时按集群实况计算“旧机持有且无其他完好副本”的段）；数据面仍走节点直推 `/agent/relay/send`（节点级出站互斥 + 规划器每发送者每轮至多一段）；接收端 sha256+长度校验、原子落盘；`POST /api/releases/:id/seat-retire` 前控制端用 `GET /agent/segments/:rid/:i` 回拉替补磁盘字节独立复核，缺一段即 409 `handover-not-verified` | 场景 6、演练阶段 3/5/6 |
+| **交接期间该席位不能切版，其他节点照常推进** | 交接单 `status!=completed` 时对替补的启用返回 409 `seat-handover`；其他批次成员与其他批次的收包/接力/启用不受影响（`RelayRunner.runHandoverRound` 把旧机作为在途发送者纳入规划） | 场景 6、演练阶段 2/5 |
+| **交接完成后迟到的启用指令也不能让旧机切版** | 控制端 `enableNode` 先查交接单：旧机一律 409 `seat-replaced`（无论是否还在批次名册、旧机是否在线）；替换时向旧机下发带单调 seq 的 `seat-replace` 决策并持久化 `state.seatReplaced`，旧机本地 `/agent/releases/:id/enable` 直接 409 `seat-replaced`（控制端失联/指令迟到/直连均拦截）；重启后标记仍在 | 场景 6、演练阶段 2/4/6/7 |
+| **后批要等替补实际生效才放行** | 替换是原位修改 `batch.nodeIds`，既有批次闸门逐节点实时核验前批 `phase=enabled & effectiveVersion=目标版本`，因此闸门自然把替补计入；替补未启用时后批启用返回 409 `batch-gate` 且 `extra.previousNode=替补 id` | 场景 6、演练阶段 7 |
+| **重启并重试原申请后同一席位只留下一个成员** | 交接单以 `requestKey`（缺省由 `rid|old|standby` 确定性派生）幂等去重；重试返回同一 `handoverId/replayed=true`，不新建交接单、不重复加成员；交接单随发布聚合原子落盘，控制端重启后恢复；旧机同目录重启后 `seatReplaced` 与分段库存保留 | 场景 6、演练阶段 4 |
+| **旧机下线后同一发布继续补齐、逐台启用** | 停旧机进程后 `RelayRunner.runUntilReady` 用现存副本继续收敛（同 `releaseId`），c1/替补/c2 逐台启用并同输入复验，后批补齐后逐台启用 | 场景 6、演练阶段 7 |
+| 本地故障夹具 + 启动说明 + 一条测试命令 | `scripts/fault-fixture.ts`、`scripts/handover-drill.ts`、`scripts/start-demo.sh`、本 README、`npm test` / `npm run fixture` / `npm run handover` | — |
 
 ### 等速两轮接力的确定性调度（测试实际输出）
 
@@ -62,6 +83,62 @@ bash scripts/stop-demo.sh
 
 轮次模型：传一段计一轮；一轮内不同发送者并发、同一发送者仅一段；一个接收者可在同一轮从多个对端收段（`c3` 在第 2 轮同时收两段）。
 夹具给每段加 12~25ms 固定等速延迟（`transferDelayMs`），逻辑轮数与墙钟时间都会打印。
+
+## 席位交接：发布中途用备用节点替换待下线目标
+
+适用于“发布进行到一半，某台尚未启用的设备必须下线”的运维场景。核心约束是
+**发布身份不变、席位成员可换、数据先于下线安全落地、切版权限随交接单调收**。
+
+### 状态机与接口
+
+```
+POST /api/releases/:rid/seat-replace
+  { oldNodeId, standbyNodeId, reason?, requestKey? }
+  → { ok, handover: SeatHandover, replayed }
+```
+
+- 校验：发布存在；`oldNodeId` 在某批次席位上且其状态不是 `enabled/目标版本`（只能替换未启用目标）；
+  `standbyNodeId` 已在控制端注册表且不是本发布既有目标，否则分别返回 `404 standby-not-registered` /
+  `409 target-already-enabled` / `409 standby-already-target`。
+- 动作：计算旧机**独有完好段** `uniqueIndexes`；把该批次 `nodeIds[seatIndex]` 原位替换为替补
+  （批次 `id/order`、`releaseId`、`manifest` 全部不变）；向替补幂等下发同一清单；
+  向旧机追加一条单调 seq 的 `seat-replace` 决策并推送（节点回执写 delivery，离线则重连补做）。
+- 幂等：`requestKey` 缺省时由 `sha256(rid|old|standby)` 派生；重复/重试返回同一交接单与
+  `replayed:true`，控制端重启后凭 `releases/<rid>.json` 中的 `handovers` 恢复。
+
+```
+接力数据面（复用既有机制，无新通道）
+  每段：POST <oldBaseUrl>/agent/relay/send { toBaseUrl:<standbyBaseUrl>, releaseId, index }
+  → 旧机出站互斥保证同一时刻一路外传；接收端 sha256+长度校验 → 临时文件+rename 原子落盘
+  调度：RelayRunner.runHandoverRound(rid, handover, round) 把旧机作为在途 holder 纳入规划，
+        仍遵守“每发送者每轮至多一段、接收方可多收”。
+
+POST /api/releases/:rid/seat-retire { handoverId? }
+  → 控制端先 GET 替补 /agent/segments/:rid/:i 回拉 uniqueIndexes 字节独立复核哈希；
+    全部通过才把交接单置为 completed、oldDecommissioned=true，否则 409 handover-not-verified。
+```
+
+### 切版拦截矩阵
+
+| 调用方 / 时机 | 结果 |
+| --- | --- |
+| 控制端 `enable {nodeId: standby}`，交接未 completed | `409 seat-handover`（席位冻结） |
+| 控制端 `enable {nodeId: old}`，任何时机（交接中/完成后/旧机已停） | `409 seat-replaced`（交接单永久记录） |
+| 直连旧机 `POST /agent/releases/:rid/enable`，收到 `seat-replace` 决策后（含重启后） | 节点本地 `409 seat-replaced`（`state.json` 持久化标记，控制端失联也拦） |
+| 后批 `enable`，前批席位的替补尚未 `phase=enabled & effectiveVersion=目标` | `409 batch-gate`，`extra.previousNode=<standby>` |
+| 其他批次成员 / 其他批次节点在交接期间 | 收包、接力、启用完全不受影响 |
+| 替补在交接 completed 且整包 ready 后 `enable` | 正常逐台切换；同一输入由 allow 变 deny |
+
+### 演练脚本时间线（`npm run handover`，约 1 秒、60 项检查）
+
+四段等长包场景：`b-current=[c1,d1,c2]`（`d1` 为待下线旧机）、`b-later=[l1,l2]`、`sp1` 为已注册纯备用。
+源在线时播种 `d1={0,2}`（独有）、`c1={1}`、`c2={3}`，随后断源。脚本依次验证：
+替换受理与名册原位变更 → 三类切版拦截与未验真禁下线 → H1 传 `#0` →
+**重启控制端（同目录/端口）与旧机 d1（同数据目录）后用同一请求体重试**（同交接单、同 key、
+名册 `[c1,sp1,c2]` 仅一个 sp1）→ H2 传 `#2`、磁盘哈希证据、并发外传被互斥串行化 →
+交接感知轮中其他节点照常推进 → `seat-retire` 完成并复测迟到启用 → 停 d1 →
+`runUntilReady` 补齐 `c1/sp1/c2` → 逐台启用 c1/c2 后证明 l1 被 batch-gate 点名 sp1 →
+启用 sp1 并同输入复验 → 补齐并启用 l1/l2 → 终态 5 成员全部 enabled、持久化产物齐备。
 
 ## 目录结构
 
@@ -85,13 +162,15 @@ src/
   source/SourceServer.ts   # 维护窗口规则源（可在线/断源/恢复，记录分段请求）
   relay/
     planner.ts             # 单轮最优接力规划（发送者容量约束 + 缺/损需求 + 批次优先级）
-    RelayRunner.ts         # 轮次执行：拉实况 → 规划 → 并发 P2P 传输 → 报告
+    RelayRunner.ts         # 轮次执行：拉实况 → 规划 → 并发 P2P 传输 → 报告（含 runHandoverRound 交接轮）
   harness/ClusterHarness.ts# 本地故障夹具装配器（真实 HTTP、临时目录、停/重启、损坏注入）
 scripts/
   fault-fixture.ts         # 故障夹具演练（npm run fixture）
+  handover-drill.ts         # 席位交接一条命令演练（npm run handover，60 项检查 / 80s 红线）
+  handover-drill.sh         # 上述演练的 shell 入口（bash scripts/handover-drill.sh）
   submit-example.ts        # 向手动集群提交演示包并分发
   start-demo.sh / stop-demo.sh
-test/acceptance.ts         # 验收测试（npm test）
+test/acceptance.ts         # 验收测试（npm test，场景 1~6 共 122 项断言）
 examples/validate-same-input.json
 ```
 
@@ -152,13 +231,13 @@ node dist/src/node/main.js --id c1 --port 9101 --data-dir .data/nodes/c1 --contr
 
 ```
 <dataDir>/control/
-  registry.json                 # 节点 id → baseUrl
-  releases/<releaseId>.json     # 发布聚合：清单、批次、各节点最近上报、最近接力视图
-  decisions/<releaseId>.json    # 决策序列（seq、类型、目标、每节点投递确认状态）
+  registry.json                 # 节点 id → baseUrl（含已注册备用节点）
+  releases/<releaseId>.json     # 发布聚合：清单、批次（席位成员）、各节点最近上报、接力视图、handovers 交接单
+  decisions/<releaseId>.json    # 决策序列（seq、类型含 seat-replace、目标、每节点投递确认状态）
   packages/<releaseId>.pack.bin # 提交时留存的整包（控制端可作发布源）
-  control-events.jsonl          # 审计事件
+  control-events.jsonl          # 审计事件（含 seat-replace-requested / seat-retire-confirmed）
 <dataDir>/nodes/<nodeId>/
-  node.json  state.json         # 配置 + 全部发布状态（have/corrupt/phase/版本水位/决策 seq）
+  node.json  state.json         # 配置 + 全部发布状态（have/corrupt/phase/版本水位/决策 seq/seatReplaced）
   packs/<version>.pack.json     # 不可变规则包快照（基线 + 目标版；回退的本地锚点）
   segments/<releaseId>/seg-<i>.bin + seg-<i>.meta.json
   quarantine/<releaseId>/...    # 哈希不符被隔离的损坏分段
@@ -175,6 +254,7 @@ node dist/src/node/main.js --id c1 --port 9101 --data-dir .data/nodes/c1 --contr
 - **节点离线**：停止节点进程；期间下发的决策在控制端为 `pending`；重启后节点心跳自动拉取并按序应用（离线补做回退）。
 - **控制端失联本地回退**：关闭控制端后直接 `POST http://<node>/agent/releases/<rid>/local-rollback`，节点凭本地基线快照切回。
 - **并发外传**：同时向同一节点的 `/agent/relay/send` 发两个请求，出站互斥保证串行（验收场景 1 末有断言）。
+- **席位交接**：`POST /api/releases/:rid/seat-replace` 用已注册备用节点替换未启用目标，随后按 `scripts/handover-drill.ts` 的时间线断源接力、重启控制端/旧机并重试原申请、`seat-retire` 确认下线；`npm run handover` 一键复演（60 项检查）。
 
 ## 设计说明
 

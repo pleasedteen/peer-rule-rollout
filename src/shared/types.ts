@@ -1,6 +1,15 @@
 // 共享领域类型：规则包、分段清单、批次、节点发布状态、控制端决策。
 
-export type DecisionType = 'pause' | 'resume' | 'rollback';
+export type DecisionType = 'pause' | 'resume' | 'rollback' | 'seat-replace';
+
+/** seat-replace 决策携带的席位交接载荷（投递给旧目标节点，使其本地拒绝迟到的启用） */
+export interface SeatDecisionPayload {
+  handoverId: string;
+  seatId: string;
+  oldNodeId: string;
+  standbyNodeId: string;
+  batchId: string;
+}
 
 /** 规则校验入口的输入（园区设备接入上报 / 鉴权请求） */
 export interface ValidateInput {
@@ -116,6 +125,10 @@ export interface NodeReleaseState {
   lastDecisionSeq: number;
   rollbackSeq?: number;
   rollbackSource?: 'decision' | 'local';
+  /** 席位交接：本节点已被备用节点接替（收到 seat-replace 决策并持久化），本地拒绝切版 */
+  seatReplaced?: boolean;
+  seatReplacedBy?: string;
+  handoverId?: string;
   lastError?: string;
   updatedAt: string;
 }
@@ -145,6 +158,60 @@ export interface DecisionRecord {
   reason?: string;
   createdAt: string;
   delivery: Record<string, DecisionDelivery>;
+  /** type=seat-replace 时的席位交接信息 */
+  seat?: SeatDecisionPayload;
+}
+
+/**
+ * 席位交接状态机：
+ *  requested  替换申请已受理，批次席位成员已由旧机改为替补（幂等）
+ *  relaying   旧机独有的完好分段正在经单路外传接力到替补
+ *  verified   独有分段已全部在替补侧“哈希验真 + 原子落盘”（可确认旧机下线）
+ *  completed  已确认旧机可下线并完成交接；此后旧机的迟到启用一律拒绝
+ */
+export type SeatHandoverStatus = 'requested' | 'relaying' | 'verified' | 'completed';
+
+export interface SeatHandoverEvent {
+  at: string;
+  type:
+    | 'replace-requested'
+    | 'segment-relayed'
+    | 'segment-verified'
+    | 'handover-verified'
+    | 'retire-confirmed'
+    | 'replayed';
+  detail?: Record<string, unknown>;
+}
+
+/** 一次“旧目标 → 已注册备用节点”的席位交接，沿用同一 releaseId / batch / manifest */
+export interface SeatHandover {
+  handoverId: string;
+  /** 幂等键：重试原申请携带相同 key（缺省由 release/batch/old/standby 确定性派生） */
+  requestKey: string;
+  releaseId: string;
+  batchId: string;
+  batchOrder: number;
+  /** 稳定席位标识：发布 + 批次 + 槽位（替换按原位置换，槽位不变） */
+  seatId: string;
+  seatIndex: number;
+  oldNodeId: string;
+  standbyNodeId: string;
+  reason?: string;
+  status: SeatHandoverStatus;
+  /** 申请时刻旧机独有、集群内无其他完好副本的分段下标（交接必须保住的段） */
+  uniqueIndexes: number[];
+  /** 已成功传到替补的独有段 */
+  relayedIndexes: number[];
+  /** 替补侧验真落盘后，控制端回拉字节复核通过的独有段 */
+  verifiedIndexes: number[];
+  /** 投递给旧机的 seat-replace 决策 seq（迟到启用的本地拦截锚点） */
+  decisionSeq?: number;
+  oldDecommissioned: boolean;
+  requestedAt: string;
+  verifiedAt?: string;
+  completedAt?: string;
+  updatedAt: string;
+  events: SeatHandoverEvent[];
 }
 
 /** 控制端持久化的发布聚合 */
@@ -162,6 +229,8 @@ export interface ReleaseRecord {
   reported: Record<string, NodeReleaseState>;
   /** 最近一轮接力调度结果（含等待补齐列表） */
   relayStatus?: RelayStatusView;
+  /** 本发布发生过的席位交接（旧目标 → 备用节点），随发布聚合原子持久化 */
+  handovers?: SeatHandover[];
 }
 
 export interface RegisteredNode {

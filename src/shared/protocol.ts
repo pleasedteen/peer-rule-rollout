@@ -103,6 +103,20 @@ export interface EnableNodeRequest {
   nodeId: string;
 }
 
+/** 控制端：用已注册备用节点替换本发布某批次中“尚未启用”的旧目标（沿用发布/批次/清单） */
+export interface SeatReplaceRequest {
+  oldNodeId: string;
+  standbyNodeId: string;
+  reason?: string;
+  /** 幂等键；重试原申请时原样携带。缺省由 release+batch+old+standby 确定性派生 */
+  requestKey?: string;
+}
+
+/** 控制端：确认旧机可下线（必须先完成独有分段在替补侧的验真落盘） */
+export interface SeatRetireRequest {
+  handoverId?: string;
+}
+
 export interface DecisionRequest {
   type: DecisionRecord['type'];
   targetNodeId?: string;
