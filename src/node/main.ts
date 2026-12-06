@@ -2,7 +2,14 @@
 import { NodeAgent } from './NodeAgent';
 import { resolve } from 'node:path';
 
-function parseArgs(argv: string[]): { nodeId: string; dataDir: string; controlUrl: string; port: number } {
+function parseArgs(argv: string[]): {
+  nodeId: string;
+  dataDir: string;
+  controlUrl: string;
+  port: number;
+  transferDelayMs: number;
+  sourceFetchTimeoutMs: number;
+} {
   const args = new Map<string, string>();
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -23,6 +30,8 @@ function parseArgs(argv: string[]): { nodeId: string; dataDir: string; controlUr
     dataDir: resolve(process.cwd(), args.get('data-dir') ?? `.data/nodes/${nodeId}`),
     controlUrl: args.get('control-url') ?? process.env.CONTROL_URL ?? 'http://127.0.0.1:8787',
     port: Number(args.get('port') ?? process.env.NODE_PORT ?? 0),
+    transferDelayMs: Number(args.get('transfer-delay-ms') ?? process.env.TRANSFER_DELAY_MS ?? 0),
+    sourceFetchTimeoutMs: Number(args.get('source-fetch-timeout-ms') ?? process.env.SOURCE_FETCH_TIMEOUT_MS ?? 20_000),
   };
 }
 
@@ -33,6 +42,8 @@ async function main(): Promise<void> {
     dataDir: cfg.dataDir,
     controlUrl: cfg.controlUrl,
     port: cfg.port,
+    transferDelayMs: cfg.transferDelayMs,
+    sourceFetchTimeoutMs: cfg.sourceFetchTimeoutMs,
     heartbeatIntervalMs: 1000,
     log: (line) => console.log(line),
   });

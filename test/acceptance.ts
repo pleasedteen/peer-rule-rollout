@@ -15,7 +15,8 @@
  */
 import { ClusterHarness } from '../src/harness/ClusterHarness';
 import { ApiError } from '../src/control/ControlServer';
-import { walkFiles } from '../src/shared/persistence';
+import { walkFiles, readJsonl } from '../src/shared/persistence';
+import { join } from 'node:path';
 import { buildReleasePackage } from '../src/node/NodeStore';
 import {
   BASELINE_PACK,
@@ -474,6 +475,115 @@ async function main(): Promise<void> {
       await harness.waitFor(() => Promise.resolve(harness.control.detail(rid).release.reported.r4?.phase === 'rolled-back'), 6000, '控制端恢复后 r4 状态对账');
       check('控制端重启恢复后，r4 的 rolled-back 状态已上报对账',
         harness.control.detail(rid).release.reported.r4?.phase === 'rolled-back');
+    } finally {
+      await harness.closeAll();
+    }
+  });
+
+  // ============================================================
+  // 场景 6：控制端内置自动接力 + 上游挂起竞态的单赢仲裁 + 控制端重启自愈
+  // ============================================================
+  await section('场景 6 ｜ 武装后后台自动接力；上游请求挂起时同伴抢先补段且同段单赢；控制端重启自动续跑', async () => {
+    const { pack, segmentSize } = buildFourSegmentPack(128);
+    const harness = await ClusterHarness.create({ nodeIds: ['a1', 'a2', 'a3', 'b1'], transferDelayMs: 0, heartbeatIntervalMs: 300, quiet: true });
+    try {
+      const batches = [
+        { id: 'b-current', order: 1, nodeIds: ['a1', 'a2', 'a3'] },
+        { id: 'b-later', order: 2, nodeIds: ['b1'] },
+      ];
+      const rid = (await harness.submit(pack, segmentSize, batches)).releaseId;
+      const source = await harness.startSource(pack, segmentSize, rid);
+
+      // 窗口播种：唯一 #3 副本在“后批” b1；a3 持 0/1/2 作为挂起竞态目标
+      await harness.assignToSourcePrefetch('b1', source, rid, [3]);
+      await harness.assignToSourcePrefetch('a1', source, rid, [0, 1]);
+      await harness.assignToSourcePrefetch('a2', source, rid, [2]);
+      await harness.assignToSourcePrefetch('a3', source, rid, [0, 1, 2]);
+      await harness.http.postJson(`${harness.baseUrlOf('b1')}/agent/heartbeat`, {}).catch(() => {});
+      await harness.waitFor(async () => (await harness.control.fetchNodeState('b1', rid))?.have.includes(3) === true, 4000, '控制端记住 b1#3');
+
+      // 断源 + 停掉唯一 #3 副本节点：存活集群内 #3 无可用副本
+      source.setOnline(false);
+      await harness.stopNode('b1');
+
+      // 一次武装：之后所有轮次由控制端进程内的 RelaySupervisor 自主执行（测试不再调用 runRound）
+      harness.control.setRelayAuto(rid, true, 300);
+      await harness.waitFor(
+        async () => harness.control.detail(rid).release.relayStatus?.unfulfillable.some((u) => u.index === 3 && u.reason === 'no-holder') === true,
+        6000,
+        '自动轮次写入 #3 no-holder 等待',
+      );
+      check('武装后控制端后台自动轮次把无副本的 #3 标记为等待（无需测试逐轮驱动）',
+        harness.control.detail(rid).release.relayStatus?.unfulfillable.some((u) => u.index === 3 && u.reason === 'no-holder') === true);
+      const a3Old = await harness.validateNode('a3', SAME_INPUT_BEFORE_AFTER);
+      check('等待期间 a3 未收齐，同一输入仍走旧规则 allow', a3Old.decision === 'allow' && a3Old.version === BASELINE_PACK.version);
+
+      // 上游把 a3 的 #3 请求挂起 2.5s
+      source.setMode('hang', { hangMs: 2500, hangIndexes: [3] });
+      const hungFetch = harness.http.postJson<{ ok: boolean; fetched: number[]; ready: boolean }>(
+        `${harness.baseUrlOf('a3')}/agent/segments/fetch-source`,
+        { sourceBaseUrl: source.baseUrl, releaseId: rid, indexes: [3] },
+      );
+      const hungReq = await source.waitForRequest(3, { inflight: true, timeoutMs: 4000 });
+      check('a3 的上游 #3 请求到达并被挂起（竞态前提）', hungReq.respondedMs === undefined);
+
+      // “新出现的同伴副本”：b1 用原数据目录重启，携已验 seg-3
+      await harness.restartNode('b1');
+      await harness.waitFor(async () => {
+        const st = await harness.nodeState('a3', rid);
+        return !!st?.ready && st.have.includes(3);
+      }, 9000, 'a3 经同伴补到 #3');
+      const adminAtWin = source.adminState();
+      const reqAtWin = adminAtWin.requests.filter((r) => r.index === 3).slice(-1)[0];
+      check('同伴补段落盘时上游挂起请求仍未响应', reqAtWin?.respondedMs === undefined, `respondedMs=${reqAtWin?.respondedMs}`);
+
+      const meta3 = harness.node('a3').agent.store.readSegmentMeta(rid, 3);
+      const a3Events = readJsonl<Record<string, unknown>>(join(harness.node('a3').dataDir, 'events.jsonl'));
+      const commits3 = a3Events.filter((e) => e.kind === 'segment-received' && e.index === 3);
+      check('a3#3 获胜路由=peer 且只有一条提交记录（同段单赢）',
+        !!meta3?.from?.startsWith('peer') && commits3.length === 1 && commits3[0].from === 'peer',
+        `from=${meta3?.from} commits=${JSON.stringify(commits3.map((c) => c.from))}`);
+      const peerCommitMs = Date.parse(String(meta3?.receivedAt ?? ''));
+
+      const hungResp = await hungFetch;
+      check('挂起的上游响应迟到后被幂等去重（fetched=[]、a3 已 ready）',
+        hungResp.status === 200 && hungResp.json?.fetched.length === 0 && hungResp.json.ready === true,
+        `${hungResp.status} ${hungResp.text.slice(0, 120)}`);
+      const sourceReq3 = source.requests.filter((r) => r.index === 3).slice(-1)[0];
+      check('时间序：同伴补段早于挂起上游响应',
+        !!sourceReq3.respondedMs && Number.isFinite(peerCommitMs) && peerCommitMs < sourceReq3.respondedMs,
+        `peer=${peerCommitMs} source=${sourceReq3.respondedMs}`);
+      const a3EventsAfter = readJsonl<Record<string, unknown>>(join(harness.node('a3').dataDir, 'events.jsonl'));
+      const dupEvent = a3EventsAfter.some((e) => e.kind === 'segment-route-duplicate' && e.index === 3 && String(e.route).startsWith('source:') && String(e.winnerRoute ?? '').startsWith('peer'));
+      check('节点事件记录 source 第二路重复让位', dupEvent);
+      check('迟到 source 路由未覆盖 peer 获胜元数据', harness.node('a3').agent.store.readSegmentMeta(rid, 3)?.from?.startsWith('peer') === true);
+
+      // 自动接力继续把 #3 扩散给 a1/a2/b1 自身缺口，全部 ready
+      await harness.waitFor(async () => {
+        const ss = await Promise.all(['a1', 'a2', 'a3', 'b1'].map((id) => harness.nodeState(id, rid)));
+        return ss.every((s) => s?.ready);
+      }, 10_000, '自动接力收敛全部节点');
+
+      // 控制端重启：relayAuto 持久化并自动重新武装，轮次水位接续
+      const roundBefore = harness.control.detail(rid).release.relayStatus?.round ?? 0;
+      await harness.restartControl();
+      await harness.waitFor(async () => {
+        const d = harness.control.detail(rid);
+        return d.release.relayAuto === true && (d.release.relayStatus?.round ?? 0) > roundBefore;
+      }, 8000, '控制端重启后自动接力恢复');
+      check('控制端重启后沿用同一发布并自动恢复后台接力（开关持久化、轮次接续）',
+        harness.control.store.releases.get(rid)?.relayAuto === true && harness.control.store.releases.size === 1);
+
+      // 批次闸门 + 逐台启用 + 实际校验
+      await expectApiCode(harness.enableNode(rid, 'b1'), 'batch-gate', '当前批未全部生效时后批 b1 被闸门拦截');
+      for (const id of ['a1', 'a2', 'a3']) {
+        await harness.enableNode(rid, id);
+        const v = await harness.validateNode(id, SAME_INPUT_BEFORE_AFTER);
+        check(`场景6 ${id} 启用后同一输入实际 deny`, v.decision === 'deny' && v.version === pack.version, JSON.stringify(v));
+      }
+      await harness.enableNode(rid, 'b1');
+      const b1v = await harness.validateNode('b1', SAME_INPUT_BEFORE_AFTER);
+      check('场景6 后批 b1 逐台启用后行为更新', b1v.decision === 'deny' && b1v.version === pack.version);
     } finally {
       await harness.closeAll();
     }

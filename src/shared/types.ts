@@ -109,6 +109,8 @@ export interface NodeReleaseState {
   /** 本次发布前的规则版本（回退目标，本地保留不可变快照） */
   preReleaseVersion: string;
   targetVersion: string;
+  /** 本次发布配置的维护窗口上游地址（节点可据此续拉缺失段；可选） */
+  sourceUrl?: string;
   /** 是否已确认暂停决定 */
   paused: boolean;
   phase: NodePhase;
@@ -158,6 +160,10 @@ export interface ReleaseRecord {
   sourceUrl?: string;
   reason?: string;
   status: 'active' | 'rolled-back';
+  /** 控制端后台自动接力开关（持久化；控制端重启后自动恢复轮次） */
+  relayAuto?: boolean;
+  /** 自动接力轮询节拍（毫秒，仅记录/展示；实际节拍由控制端参数决定） */
+  relayIntervalMs?: number;
   /** 节点最近一次心跳/上报的状态快照 */
   reported: Record<string, NodeReleaseState>;
   /** 最近一轮接力调度结果（含等待补齐列表） */
@@ -213,6 +219,6 @@ export interface ClusterCheckResult {
 export interface RelayStatusView {
   round: number;
   at: string;
-  transfers: { from: string; to: string; index: number; ok: boolean; error?: string }[];
+  transfers: { from: string; to: string; index: number; reason?: PlannedTransfer['reason']; ok: boolean; error?: string }[];
   unfulfillable: UnfulfillableNeed[];
 }

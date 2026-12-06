@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { ControlStore } from './ControlStore';
 import { buildReleasePackage } from '../node/NodeStore';
+import { RelaySupervisor } from '../relay/RelaySupervisor';
 import { HttpClient, readRawBody, sendJson, sendError, listenServer, closeServer } from '../shared/http';
 import { writeFileAtomic } from '../shared/persistence';
 import { newId, nowIso } from '../shared/util';
@@ -20,6 +21,7 @@ import type {
   DecisionRequest,
   EnableNodeRequest,
   HeartbeatRequest,
+  RelayAutoRequest,
   RegisterNodeRequest,
   SubmitReleaseDto,
 } from '../shared/protocol';
@@ -35,6 +37,8 @@ export interface ControlServerOptions {
   port?: number;
   host?: string;
   log?: (line: string) => void;
+  /** 内置自动接力调度节拍（毫秒），默认 300 */
+  relayIntervalMs?: number;
 }
 
 export interface AssignmentResult {
@@ -47,6 +51,8 @@ export class ControlServer {
   readonly store: ControlStore;
   private server: http.Server | null = null;
   private client = new HttpClient(10_000);
+  /** 内置自动接力调度器（控制端进程内后台轮次；重启后按持久化开关重新武装） */
+  readonly supervisor: RelaySupervisor;
   baseUrl = '';
   actualPort = 0;
   private readonly log: (line: string) => void;
@@ -54,6 +60,10 @@ export class ControlServer {
   constructor(private readonly opts: ControlServerOptions) {
     this.store = new ControlStore(opts.dataDir);
     this.log = opts.log ?? (() => {});
+    this.supervisor = new RelaySupervisor(this, {
+      intervalMs: opts.relayIntervalMs ?? 300,
+      log: (line) => this.log(line),
+    });
   }
 
   async start(): Promise<number> {
@@ -62,7 +72,7 @@ export class ControlServer {
         this.log(`[control] handler error: ${(err as Error).message}`);
         if (!res.headersSent) {
           const e = err as ApiError;
-          sendError(res, e.status ?? 500, e.message, e.extra);
+          sendError(res, e.status ?? 500, e.message, { code: e.code ?? 'internal', ...(e.extra ?? {}) });
         } else {
           res.end();
         }
@@ -70,12 +80,21 @@ export class ControlServer {
     });
     this.actualPort = await listenServer(this.server, this.opts.port ?? 0, this.opts.host ?? '127.0.0.1');
     this.baseUrl = `http://127.0.0.1:${this.actualPort}`;
-    this.store.event({ kind: 'control-started', baseUrl: this.baseUrl });
+    this.supervisor.start();
+    // 重启接续：持久化中标记 relayAuto 的发布自动恢复后台轮次（不新建发布、不丢轮次水位）
+    for (const rec of this.store.releases.values()) {
+      if (rec.relayAuto) {
+        this.log(`[control] 恢复发布 ${rec.releaseId} 的自动接力武装`);
+        this.supervisor.arm(rec.releaseId);
+      }
+    }
+    this.store.event({ kind: 'control-started', baseUrl: this.baseUrl, relayAutoRearmed: [...this.store.releases.values()].filter((r) => r.relayAuto).map((r) => r.releaseId) });
     this.log(`[control] listening on ${this.baseUrl} (data=${this.opts.dataDir})`);
     return this.actualPort;
   }
 
   async close(): Promise<void> {
+    this.supervisor.stop();
     if (this.server) await closeServer(this.server);
     this.server = null;
     this.store.event({ kind: 'control-stopped' });
@@ -101,7 +120,13 @@ export class ControlServer {
     for (const b of dto.batches) {
       if (!Array.isArray(b.nodeIds) || b.nodeIds.length === 0) throw new ApiError(400, 'bad-batch', `批次 ${b.id} 没有目标节点`);
     }
-    const releaseId = newId('rel');
+    let releaseId = newId('rel');
+    if (dto.releaseId !== undefined) {
+      const wanted = String(dto.releaseId);
+      if (!/^[A-Za-z0-9._-]{3,80}$/.test(wanted)) throw new ApiError(400, 'bad-release-id', `非法 releaseId: ${wanted}`);
+      if (this.store.releases.has(wanted)) throw new ApiError(409, 'release-exists', `发布已存在: ${wanted}`);
+      releaseId = wanted;
+    }
     const segmentSize = dto.segmentSize && dto.segmentSize > 0 ? dto.segmentSize : 256 * 1024;
     const built = buildReleasePackage(releaseId, dto.pack, segmentSize);
     // 控制端留存整包字节，可作为本地发布源向节点补发（运维提交即落盘）
@@ -116,6 +141,8 @@ export class ControlServer {
       sourceUrl: dto.sourceUrl,
       reason: dto.reason,
       status: 'active',
+      relayAuto: dto.relayAuto ?? false,
+      relayIntervalMs: dto.relayIntervalMs,
       reported: {},
     };
     this.store.saveRelease(rec);
@@ -125,9 +152,11 @@ export class ControlServer {
       version: rec.version,
       segments: built.manifest.segmentCount,
       packSha256: rec.packSha256.slice(0, 12),
+      sourceUrl: rec.sourceUrl,
+      relayAuto: rec.relayAuto,
       batches: rec.batches.map((b) => ({ id: b.id, order: b.order, nodes: b.nodeIds })),
     });
-    this.log(`[control] 已提交发布 ${releaseId} v${rec.version}，${built.manifest.segmentCount} 段，批次 ${rec.batches.length} 个`);
+    this.log(`[control] 已提交发布 ${releaseId} v${rec.version}，${built.manifest.segmentCount} 段，批次 ${rec.batches.length} 个${rec.sourceUrl ? `，维护窗口上游=${rec.sourceUrl}` : ''}${rec.relayAuto ? '，自动接力已武装' : ''}`);
 
     const assignments: AssignmentResult[] = [];
     for (const batch of rec.batches) {
@@ -135,6 +164,7 @@ export class ControlServer {
         assignments.push(await this.assignNode(rec, nodeId));
       }
     }
+    if (rec.relayAuto) this.supervisor.arm(releaseId);
     return { release: rec, assignments };
   }
 
@@ -150,6 +180,7 @@ export class ControlServer {
         version: rec.version,
         manifest: rec.manifest,
         batch,
+        sourceUrl: rec.sourceUrl,
       });
       if (resp.status !== 200 || !resp.json?.ok) {
         return { nodeId, ok: false, error: `HTTP ${resp.status} ${resp.text.slice(0, 160)}` };
@@ -350,10 +381,48 @@ export class ControlServer {
     rec.relayStatus = {
       round: report.round,
       at: report.finishedAt,
-      transfers: report.executed.map((e) => ({ from: e.from, to: e.to, index: e.index, ok: e.ok, error: e.error })),
+      transfers: report.executed.map((e) => ({
+        from: e.from,
+        to: e.to,
+        index: e.index,
+        reason: e.reason,
+        ok: e.ok,
+        error: e.error,
+      })),
       unfulfillable: report.unfulfillable,
     };
     this.store.saveRelease(rec);
+    // 追加审计事件：每轮的传输原因/成败与等待列表不可变留存，
+    // 即使 relayStatus 被后续空轮覆盖，也能从 control-events.jsonl 复盘“重启后只补坏段”。
+    this.store.event({
+      kind: 'relay-round',
+      releaseId: rid,
+      round: report.round,
+      elapsedMs: report.elapsedMs,
+      transfers: report.executed.map((e) => ({
+        from: e.from,
+        to: e.to,
+        index: e.index,
+        reason: e.reason,
+        ok: e.ok,
+        error: e.error,
+      })),
+      unfulfillable: report.unfulfillable,
+    });
+  }
+
+  /** 运维/演练手动触发一轮接力（与后台自动调度共用轮次水位与在途锁） */
+  async runRelayRound(rid: string): Promise<RoundReport | null> {
+    this.requireRelease(rid);
+    return await this.supervisor.runOnce(rid);
+  }
+
+  /** 武装/解除某发布的后台自动接力（持久化，控制端重启后自动恢复） */
+  setRelayAuto(rid: string, enabled: boolean, intervalMs?: number): { relayAuto: boolean } {
+    this.requireRelease(rid);
+    if (enabled) this.supervisor.arm(rid, intervalMs);
+    else this.supervisor.disarm(rid);
+    return { relayAuto: enabled };
   }
 
   // ------------------------------------------------------------- 逐台启用 + 批次闸门
@@ -473,6 +542,33 @@ export class ControlServer {
       const body = (await this.readJson(req)) as EnableNodeRequest;
       const result = await this.enableNode(rid, body.nodeId);
       sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+
+    // 手动跑一轮接力（通常由后台自动调度器周期执行；此口供运维/演练即时触发）
+    if (method === 'POST' && (m = p.match(/^\/api\/releases\/([^/]+)\/relay$/))) {
+      const rid = decodeURIComponent(m[1]);
+      const body = (await this.readJson(req).catch(() => ({}))) as { round?: number };
+      const report = await this.runRelayRound(rid);
+      if (!report) {
+        sendJson(res, 202, { ok: true, skipped: true, reason: 'round-in-flight' });
+        return;
+      }
+      if (typeof body.round === 'number' && body.round !== report.round) {
+        // 轮次号由控制端按持久化水位统一分配；忽略客户端指定值，仅在响应中说明
+        this.log(`[control] 客户端指定轮次 ${body.round} 与控制端水位 ${report.round} 不一致，以控制端为准`);
+      }
+      sendJson(res, 200, { ok: true, report });
+      return;
+    }
+
+    // 武装/解除后台自动接力（断源后自动同伴直传的开关，持久化、重启自愈）
+    if (method === 'POST' && (m = p.match(/^\/api\/releases\/([^/]+)\/relay\/auto$/))) {
+      const rid = decodeURIComponent(m[1]);
+      const body = (await this.readJson(req)) as RelayAutoRequest;
+      if (typeof body?.enabled !== 'boolean') throw new ApiError(400, 'bad-request', '需要 { "enabled": true | false }');
+      const result = this.setRelayAuto(rid, body.enabled, body.intervalMs);
+      sendJson(res, 200, { ok: true, releaseId: rid, ...result });
       return;
     }
 

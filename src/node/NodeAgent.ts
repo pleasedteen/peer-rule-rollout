@@ -44,6 +44,8 @@ export interface NodeAgentOptions {
   /** 等速链路：每发一段附加的固定传输耗时（毫秒），用于本地等速验收 */
   transferDelayMs?: number;
   heartbeatIntervalMs?: number;
+  /** 从上游拉取单段的 HTTP 超时（毫秒）；挂起故障演练需大于源端 hang 延迟 */
+  sourceFetchTimeoutMs?: number;
   /** 启动时是否自动注册/心跳（测试可关闭后手动驱动） */
   autoHeartbeat?: boolean;
   log?: (line: string) => void;
@@ -65,6 +67,7 @@ export class NodeAgent {
   actualPort = 0;
   readonly transferDelayMs: number;
   readonly heartbeatIntervalMs: number;
+  readonly sourceFetchTimeoutMs: number;
   readonly autoHeartbeat: boolean;
   lastHeartbeatError: string | null = null;
   outboundActive = false;
@@ -76,6 +79,7 @@ export class NodeAgent {
     this.store = new NodeStore(opts.dataDir, opts.nodeId, opts.controlUrl);
     this.transferDelayMs = opts.transferDelayMs ?? 0;
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? 1000;
+    this.sourceFetchTimeoutMs = opts.sourceFetchTimeoutMs ?? 20_000;
     this.autoHeartbeat = opts.autoHeartbeat ?? true;
     this.log = opts.log ?? (() => {});
   }
@@ -169,6 +173,7 @@ export class NodeAgent {
         existing.manifest = dto.manifest;
         existing.batchId = dto.batch.id;
         existing.batchOrder = dto.batch.order;
+        if (dto.sourceUrl) existing.sourceUrl = dto.sourceUrl;
         this.reconcileFromDisk(existing);
         existing.updatedAt = nowIso();
         this.store.persist();
@@ -186,6 +191,7 @@ export class NodeAgent {
         effectiveVersion: this.store.state.activeVersion,
         preReleaseVersion: this.store.state.activeVersion,
         targetVersion: dto.manifest.version,
+        sourceUrl: dto.sourceUrl,
         paused: false,
         phase: 'collecting',
         lastDecisionSeq: 0,
@@ -269,6 +275,16 @@ export class NodeAgent {
       const existing = this.store.readSegmentMeta(rid, index);
       if (existing && existing.sha256 === meta.sha256 && this.store.readSegmentBytes(rid, index)?.equals(bytes)) {
         if (!state.have.includes(index)) state.have = [...state.have, index].sort((a, b) => a - b);
+        // 单段单赢仲裁：同一 (节点,分段) 只有一路提交生效；后到的另一路（如挂起后才响应的上游）
+        // 校验一致后幂等让位，绝不覆盖已落盘的获胜副本（meta.from 保持获胜路由）。
+        this.store.event({
+          kind: 'segment-route-duplicate',
+          releaseId: rid,
+          index,
+          route: from,
+          winnerRoute: existing.from ?? 'unknown',
+          sha256: meta.sha256,
+        });
         this.store.persist();
         return { duplicate: true, ready: state.ready, phase: state.phase, have: [...state.have] };
       }
@@ -324,19 +340,20 @@ export class NodeAgent {
         continue; // 续传只补缺失或损坏
       }
       const url = `${req.sourceBaseUrl.replace(/\/$/, '')}/segments/${index}`;
-      const bytes = await this.httpGetBuffer(url);
+      const bytes = await this.httpGetBuffer(url, this.sourceFetchTimeoutMs);
       const result = await this.ingestSegment(req.releaseId, index, bytes, meta.sha256, `source:${req.sourceBaseUrl}`);
       if (!result.duplicate) fetched.push(index);
     }
     return { fetched, skipped, ready: !!this.store.state.releases[req.releaseId]?.ready };
   }
 
-  private async httpGetBuffer(url: string): Promise<Buffer> {
-    // 用 Node http 直接取字节，避免 JSON 客户端把分段当文本
+  private async httpGetBuffer(url: string, timeoutMs = 20_000): Promise<Buffer> {
+    // 用 Node http 直接取字节，避免 JSON 客户端把分段当文本；
+    // 带超时：上游长期挂起时不会永久占用拉取流程（挂起竞态演练的 hang 延迟小于该超时）。
     return await new Promise<Buffer>((resolve, reject) => {
       const u = new URL(url);
       const req = http.request(
-        { hostname: u.hostname, port: u.port || 80, path: `${u.pathname}${u.search}`, method: 'GET' },
+        { hostname: u.hostname, port: u.port || 80, path: `${u.pathname}${u.search}`, method: 'GET', timeout: timeoutMs },
         (res) => {
           const chunks: Buffer[] = [];
           res.on('data', (c: Buffer) => chunks.push(c));
@@ -346,6 +363,7 @@ export class NodeAgent {
           });
         },
       );
+      req.on('timeout', () => req.destroy(new Error(`源端分段请求超时 ${timeoutMs}ms: ${url}`)));
       req.on('error', reject);
       req.end();
     });

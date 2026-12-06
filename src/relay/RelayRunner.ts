@@ -47,13 +47,37 @@ export class RelayRunner {
     return states;
   }
 
+  /**
+   * 规划专用实况：只采用本轮可经 HTTP 读到的节点状态。
+   * 不可达节点（进程停止/重启中）的旧库存不能算作“可用副本”，
+   * 否则规划器会向死节点安排传输、或把本应 no-holder 的缺段误判为有副本。
+   * 返回 live 状态表与不可达节点列表。
+   */
+  async collectLiveStates(rid: string): Promise<{ live: Map<string, NodeReleaseState>; unreachable: string[] }> {
+    const detail = this.control.detail(rid);
+    const allIds = detail.release.batches.flatMap((b) => b.nodeIds);
+    const live = new Map<string, NodeReleaseState>();
+    const unreachable: string[] = [];
+    await Promise.all(
+      allIds.map(async (nodeId) => {
+        const st = await this.control.fetchNodeState(nodeId, rid);
+        if (st) live.set(nodeId, st);
+        else unreachable.push(nodeId);
+      }),
+    );
+    return { live, unreachable };
+  }
+
   async runRound(rid: string, round: number, opts: RunRoundOptions = {}): Promise<RoundReport> {
     const startedAt = Date.now();
-    const statesMap = await this.collectStates(rid);
+    const { live: statesMap, unreachable } = await this.collectLiveStates(rid);
     const detail = this.control.detail(rid);
     const batchOrderOf = new Map<string, number>();
     for (const b of detail.release.batches) for (const n of b.nodeIds) batchOrderOf.set(n, b.order);
 
+    if (unreachable.length > 0) {
+      this.log(`[relay] 第 ${round} 轮：不可达节点 ${unreachable.join(',')}（其旧库存不计入可用副本）`);
+    }
     const plannerStates: PlannerNodeState[] = [...statesMap.values()].map((s) => ({
       nodeId: s.nodeId,
       batchOrder: s.batchOrder ?? batchOrderOf.get(s.nodeId) ?? 99,

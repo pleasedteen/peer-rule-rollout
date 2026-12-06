@@ -7,6 +7,8 @@ export interface AssignReleaseDto {
   manifest: Manifest;
   batch: BatchSpec;
   reason?: string;
+  /** 发布配置的维护窗口上游（节点续拉缺失段时使用） */
+  sourceUrl?: string;
 }
 
 export interface AssignReleaseResponse {
@@ -91,12 +93,27 @@ export interface AckDecisionRequest {
 }
 
 export interface SubmitReleaseDto {
+  /** 可选：演练/外部编排指定稳定 releaseId（不传则控制端生成） */
+  releaseId?: string;
   version: string;
   pack: import('./types').RulePack;
   segmentSize?: number;
   batches: BatchSpec[];
   sourceUrl?: string;
   reason?: string;
+  /** 提交即启用控制端后台自动接力（断源后无需逐轮手动驱动） */
+  relayAuto?: boolean;
+  relayIntervalMs?: number;
+}
+
+export interface RelayAutoRequest {
+  enabled: boolean;
+  intervalMs?: number;
+}
+
+export interface RelayRoundRequest {
+  /** 可选：指定轮次号（默认由控制端按持久化水位递增） */
+  round?: number;
 }
 
 export interface EnableNodeRequest {
